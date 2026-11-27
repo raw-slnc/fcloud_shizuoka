@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import math
 import os
 import colorsys
 from qgis.PyQt import sip
@@ -14,8 +15,8 @@ from qgis.core import (
     Qgis, QgsMessageLog,
     QgsProject, QgsVectorLayer, QgsFeature, QgsGeometry,
     QgsField, QgsVectorFileWriter, QgsFeatureRequest,
-    QgsCoordinateTransform, QgsCoordinateReferenceSystem,
-    QgsNetworkAccessManager,
+    QgsCoordinateTransform, QgsCoordinateReferenceSystem, QgsCsException,
+    QgsNetworkAccessManager, QgsFields, QgsPointXY,
 )
 from qgis.gui import QgsVertexMarker
 from qgis.PyQt.QtCore import QMetaType
@@ -24,7 +25,16 @@ from .constants import (
     _API_BASE, _MORI_MVT_ZOOM, _NORIN_OFFICES, _NENDO_LIST, _TOGGLE_BTN_QSS_LAYER,
     _MORI_FIELDS, _MORI_COL_W, _MORI_COL_W_DEFAULT,
 )
+from . import table_export
 from .layer_cleanup import remove_project_layer
+
+# 表の右クリックの書き出し（CSV・GPKG）で、取得元の列に入れる文字
+_MORI_EXPORT_SOURCE = '静岡県森林クラウド 森の力再生事業'
+# GPKG に書き出すときの座標系。形が無い実施箇所は位置の点から円を作るので、メートルで測れる
+# 平面直角座標系にする（静岡県は第VIII系）
+_MORI_EXPORT_CRS = 'EPSG:6676'
+# 総面積が分からないときの円の半径（m）
+_MORI_EXPORT_CIRCLE_RADIUS_M = 20.0
 
 
 class MoriMixin:
@@ -76,6 +86,9 @@ class MoriMixin:
         v.addLayout(row)
 
         self.tbl_mori = self._make_table([lbl for lbl, *_ in _MORI_FIELDS])
+        self._register_table_export(
+            self.tbl_mori, lambda: '森の力再生事業', lambda: _MORI_EXPORT_SOURCE,
+            self._mori_export_gpkg)
         hdr = self.tbl_mori.horizontalHeader()
         # 列数が多いので Stretch をやめ、既定幅＋横スクロールで扱う
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
@@ -575,6 +588,143 @@ class MoriMixin:
     # ------------------------------------------------------------------
     # レイヤー管理
     # ------------------------------------------------------------------
+
+    # ------------------------------------------------------------------
+    # 表の右クリックの書き出し（table_export）
+    # ------------------------------------------------------------------
+
+    def _mori_export_gpkg(self):
+        """表で選んだ実施箇所を GPKG に書き出す。形は森林クラウドの実施箇所の形。形が無いものは、
+        位置の点に総面積と同じ面積の円（総面積が分からなければ半径 20 m）を置き、「形」の列で見分けられるようにする。
+        列は表と同じ（値は元の型）に、管理番号・形・取得元・書き出し日を足す。"""
+        recs = []
+        for r in table_export.selected_rows(self.tbl_mori):
+            item = self.tbl_mori.item(r, 0)
+            rec = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+            if isinstance(rec, dict):
+                recs.append(rec)
+        if not recs:
+            return
+        target = table_export.ask_gpkg_target(self, '森の力再生事業-しぼりこみ')
+        if target is None:
+            return
+        crs = QgsCoordinateReferenceSystem(_MORI_EXPORT_CRS)
+        kanris = [str(rec.get('管理番号', '') or '').strip() for rec in recs]
+        shapes = self._mori_shapes_for({k for k in kanris if k}, crs)
+
+        def _raw(rec, keys):
+            for k in keys:
+                v = rec.get(k)
+                if v is not None and str(v) not in ('', 'NULL', 'None'):
+                    return v
+            return None
+
+        cols = [('管理番号', ('管理番号',))] + [(lbl, tuple(keys)) for lbl, *keys in _MORI_FIELDS]
+        values = [[_raw(rec, keys) for _lbl, keys in cols] for rec in recs]
+        types = [table_export.field_type_for([row[i] for row in values]) for i in range(len(cols))]
+        fields = QgsFields()
+        for (lbl, _keys), mtype in zip(cols, types):
+            fields.append(QgsField(lbl, mtype))
+        for extra in ('形',) + table_export.PROVENANCE_FIELDS:
+            fields.append(QgsField(extra, QMetaType.Type.QString))
+        stamp = table_export.today()
+        to_crs = QgsCoordinateTransform(
+            QgsCoordinateReferenceSystem('EPSG:4326'), crs, QgsProject.instance())
+        feats, circles, nowhere = [], 0, 0
+        for rec, kanri, row in zip(recs, kanris, values):
+            geom, kind = shapes.get(kanri), '実施箇所の形'
+            if geom is None:
+                geom, kind = self._mori_export_circle(rec, to_crs)
+                if geom is None:
+                    nowhere += 1
+                else:
+                    circles += 1
+            feat = QgsFeature(fields)
+            feat.setAttributes([table_export.convert_value(v, t) for v, t in zip(row, types)]
+                               + [kind, _MORI_EXPORT_SOURCE, stamp])
+            feat.setGeometry(table_export.to_multi(geom))
+            feats.append(feat)
+        # 「追加」で同じ実施箇所かは、管理番号で見分ける
+        done = table_export.write_and_add(
+            self, target, fields, feats, crs, Qgis.WkbType.MultiPolygon, key_fields=['管理番号'])
+        if done:
+            notes = []
+            if circles:
+                notes.append(f'選んだうち {circles:,} 件は形が無いため位置からの円')
+            if nowhere:
+                notes.append(f'{nowhere:,} 件は位置も分からないため形なし')
+            self.iface.messageBar().pushSuccess(
+                'GPKGをエクスポート', table_export.done_text(target, *done, note='、'.join(notes)))
+
+    @staticmethod
+    def _mori_export_circle(rec, to_crs):
+        """形の無い実施箇所の、位置の点からの円 (形, 「形」の列の文字)。位置が無ければ (None, '位置不明')。"""
+        try:
+            pt = to_crs.transform(QgsPointXY(float(rec.get('hilight_point_x')),
+                                             float(rec.get('hilight_point_y'))))
+        except (TypeError, ValueError, QgsCsException):
+            return None, '位置不明'
+        ha = None
+        for key in ('対象森林_総面積', '表示用_対象森林_総面積'):
+            try:
+                ha = float(str(rec.get(key)).replace(',', '').replace('ha', '').strip())
+                break
+            except (TypeError, ValueError):
+                continue
+        if ha and ha > 0:
+            radius = math.sqrt(ha * 10000 / math.pi)  # 円の面積を総面積に合わせる
+            kind = '位置からの円（総面積と同じ面積）'
+        else:
+            radius = _MORI_EXPORT_CIRCLE_RADIUS_M
+            kind = f'位置からの円（半径{radius:g}m）'
+        return QgsGeometry.fromPointXY(pt).buffer(radius, 36), kind
+
+    def _mori_shapes_for(self, kanris, crs):
+        """管理番号ごとの実施箇所の形（crs の座標系、複数の部分は1つに合わせる）。
+        表で行を選んだときと同じく、キャッシュの GPKG → 表示中のレイヤー → 取得した MVT の形の順に探す。"""
+        parts = {}
+        if not kanris:
+            return parts
+
+        def _take(layer, want):
+            quoted = ','.join("'" + k.replace("'", "''") + "'" for k in sorted(want))
+            xf = (QgsCoordinateTransform(layer.crs(), crs, QgsProject.instance())
+                  if layer.crs() != crs else None)
+            req = QgsFeatureRequest().setFilterExpression(f'"管理番号" IN ({quoted})')
+            for f in layer.getFeatures(req):
+                k = str(f['管理番号'] or '').strip()
+                g = f.geometry()
+                if k not in want or g is None or g.isEmpty():
+                    continue
+                g = QgsGeometry(g)
+                if xf is not None:
+                    g.transform(xf)
+                parts.setdefault(k, []).append(g)
+
+        gpkg = self._get_mori_gpkg_path()
+        if gpkg and os.path.exists(gpkg):
+            lyr = QgsVectorLayer(f'{gpkg}|layername=森の力実施箇所', 'temp', 'ogr')
+            if lyr.isValid() and lyr.fields().indexOf('管理番号') >= 0:
+                _take(lyr, set(kanris))
+        missing = set(kanris) - parts.keys()
+        if missing and self._mori_vector_layer_id:
+            vl = QgsProject.instance().mapLayer(self._mori_vector_layer_id)
+            if vl is not None and not sip.isdeleted(vl) and vl.fields().indexOf('管理番号') >= 0:
+                _take(vl, missing)
+        missing = set(kanris) - parts.keys()
+        if missing and self._mori_layer_features:
+            xf = QgsCoordinateTransform(
+                QgsCoordinateReferenceSystem('EPSG:4326'), crs, QgsProject.instance())
+            for f in self._mori_layer_features:
+                k = str(f.get('管理番号', '')).strip()
+                if k not in missing:
+                    continue
+                g = QgsGeometry.fromWkt(f.get('geometry', '') or '')
+                if g is None or g.isEmpty():
+                    continue
+                g.transform(xf)
+                parts.setdefault(k, []).append(g)
+        return {k: QgsGeometry.unaryUnion(gs) for k, gs in parts.items()}
 
     def _get_mori_gpkg_path(self):
         home = QgsProject.instance().homePath()

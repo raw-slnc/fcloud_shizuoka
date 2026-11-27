@@ -20,10 +20,11 @@ from qgis.PyQt.QtNetwork import QNetworkRequest, QNetworkReply
 from qgis.core import (
     QgsProject, QgsVectorLayer, QgsRasterLayer,
     QgsNetworkAccessManager, QgsCoordinateTransform, QgsWkbTypes,
-    QgsLayerTreeLayer, QgsFeatureRequest, QgsGeometry,
+    QgsLayerTreeLayer, QgsFeatureRequest, QgsGeometry, QgsDataSourceUri,
 )
 from qgis.gui import QgsRubberBand
 
+from . import table_export
 from .cache_db import CacheDB
 from .constants import (
     _API_BASE, _CITY_TO_NORIN, _TOGGLE_BTN_QSS_LAYER,
@@ -111,30 +112,12 @@ def _copy_table_selection(table):
     """見出し行＋選択行を TSV（行=改行 / 列=タブ）でクリップボードへコピーする。
     見出しもデータ行と同じタブ区切り1行として先頭に入る。"""
     from qgis.PyQt.QtWidgets import QApplication
-    sel = table.selectionModel()
-    if sel is None or not sel.hasSelection():
+    # 選んだ範囲の行と列（隠した列は入れない）。セルの一覧は作らない（Ctrl+A のあとでも止まらないように）。
+    # 表のモデルから読むので、QTableWidget の表も、モデルとビューを分けた表も同じように扱える
+    headers, data = table_export.selection_text(table)
+    if not data:
         return
-    # 選ばれたセルの一覧（selectedIndexes）は作らず、選ばれた範囲から行と列を求める。
-    # 表で Ctrl+A を押すと一覧が行数×列数の大きさになり、止まるため
-    rows, cols = set(), set()
-    for rng in sel.selection():
-        rows.update(range(rng.top(), rng.bottom() + 1))
-        cols.update(range(rng.left(), rng.right() + 1))
-    rows, cols = sorted(rows), sorted(cols)
-    # 表のモデルから読む（QTableWidget の表も、モデルとビューを分けた表も同じように扱える）
-    model = table.model()
-
-    def _header(c):
-        h = model.headerData(c, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole)
-        return str(h).strip() if h is not None else ''
-
-    def _cell(r, c):
-        v = model.index(r, c).data(Qt.ItemDataRole.DisplayRole)
-        return str(v).strip() if v is not None else ''
-
-    lines = ['\t'.join(_header(c) for c in cols)]
-    for r in rows:
-        lines.append('\t'.join(_cell(r, c) for c in cols))
+    lines = ['\t'.join(headers)] + ['\t'.join(r) for r in data]
     QApplication.clipboard().setText('\n'.join(lines))
 
 
@@ -420,7 +403,8 @@ class FcloudWindow(HoanrinMixin, MoriMixin, KeikakuMixin, RinchiMixin, Shinrinbo
         self.btn_bg_cs3d = QPushButton(_BG_CS3D_NAME)
         self.btn_bg_cs3d.setToolTip(
             '森林クラウドの背景タイル「静岡県 微地形表現図」（CS立体図）を'
-            'レイヤーとして追加する。追加済みならグレーアウト。\n'
+            'レイヤーとして追加する。表示中のいちばん下のラスタ（ふつうは背景地図）のすぐ上に入れる。'
+            '追加済みならグレーアウト。\n'
             '通常のレイヤーとして残る（トグルではなく、プラグイン終了時に自動では消えない）')
         self.btn_bg_cs3d.setStyleSheet(_btn_style)
         bottom_row.addWidget(self.btn_bg_cs3d)
@@ -536,7 +520,30 @@ class FcloudWindow(HoanrinMixin, MoriMixin, KeikakuMixin, RinchiMixin, Shinrinbo
             return
         menu = QMenu(table)
         menu.addAction('選択列をコピー', lambda: _copy_table_selection(table))
+        export = getattr(self, '_table_exports', {}).get(table)
+        if export is not None:
+            base_name, source, gpkg = export
+            menu.addSeparator()
+            menu.addAction('CSVをエクスポート',
+                           lambda: self._export_table_csv(table, base_name(), source()))
+            if gpkg is not None:
+                menu.addAction('GPKGをエクスポート', gpkg)
         menu.exec(table.viewport().mapToGlobal(pos))
+
+    def _register_table_export(self, table, base_name, source, gpkg=None):
+        """表の右クリックに「CSVをエクスポート」（と「GPKGをエクスポート」）を付ける。
+        base_name()：ファイル名の元になる名前、source()：取得元の列に入れる文字（どちらも押した時点のもの）。
+        gpkg：GPKG に書き出す処理。None なら CSV だけ。"""
+        if not hasattr(self, '_table_exports'):
+            self._table_exports = {}
+        self._table_exports[table] = (base_name, source, gpkg)
+
+    def _export_table_csv(self, table, base_name, source):
+        done = table_export.export_csv(self, table, base_name, source)
+        if done:
+            path, n = done
+            self.iface.messageBar().pushSuccess(
+                'CSVをエクスポート', f'{n:,} 行を {os.path.basename(path)} に書き出しました。')
 
     def _post_api(self, url, params, callback, progress=None, received=None):
         """progress(受け取った量, 全体の量)：受け取りの進み具合（全体の量が不明なら -1 などの0以下）。
@@ -745,25 +752,50 @@ class FcloudWindow(HoanrinMixin, MoriMixin, KeikakuMixin, RinchiMixin, Shinrinbo
             return
         btn.setEnabled(not self._bg_cs3d_layer_exists())
 
-    def _add_layer_at_bottom(self, layer, visible=True):
-        """背景タイル用。既存レイヤーの下（描画順で最背面）に追加する。"""
-        QgsProject.instance().addMapLayer(layer, False)
-        root = QgsProject.instance().layerTreeRoot()
+    def _add_layer_above_lowest_raster(self, layer, visible=True):
+        """背景タイル用。表示中のいちばん下のラスタ（ふつうは背景地図）のすぐ上に追加する。
+        いちばん下に入れると、不透明な背景地図があるプロジェクトでは覆われて何も変わらないように
+        見えるため。表示中のラスタが無ければ最背面に入れる。
+        戻り値：すぐ下になったレイヤーの名前（最背面に入れたときは None）。"""
+        project = QgsProject.instance()
+        root = project.layerTreeRoot()
+        # レイヤーパネルの並び（上から）で、表示中のラスタのうち最後のもの
+        below = None
+        for node in root.findLayers():
+            lyr = node.layer()
+            if isinstance(lyr, QgsRasterLayer) and node.isVisible():
+                below = node
+        project.addMapLayer(layer, False)
         node = QgsLayerTreeLayer(layer)
         node.setItemVisibilityChecked(visible)
-        root.insertChildNode(len(list(root.children())), node)
+        if below is None:
+            root.insertChildNode(len(list(root.children())), node)
+            return None
+        parent = below.parent()
+        parent.insertChildNode(parent.children().index(below), node)
+        return below.layer().name()
 
     def _add_bg_cs3d_layer(self):
         if self._bg_cs3d_layer_exists():
             self._update_bg_cs3d_btn_state()
             return
-        encoded = urllib.parse.quote(_BG_CS3D_URL, safe='')
-        layer = QgsRasterLayer(
-            f'type=xyz&url={encoded}&zmax=18&zmin=4', _BG_CS3D_NAME, 'wms')
+        # URI は QGIS がブラウザの XYZ 接続で作るのと同じ方法で組み立てる。URL を ':' '/' まで
+        # 符号化すると、QGIS 3.44 ではレイヤーは有効になるのにタイルが1枚も描かれない（QGIS 4 では描かれる）
+        uri = QgsDataSourceUri()
+        uri.setParam('type', 'xyz')
+        uri.setParam('url', _BG_CS3D_URL)
+        uri.setParam('zmax', '18')
+        uri.setParam('zmin', '4')
+        layer = QgsRasterLayer(bytes(uri.encodedUri()).decode('utf-8'), _BG_CS3D_NAME, 'wms')
         if not layer.isValid():
             QMessageBox.warning(self, _BG_CS3D_NAME, 'レイヤーの追加に失敗しました。')
             return
-        self._add_layer_at_bottom(layer)
+        below = self._add_layer_above_lowest_raster(layer)
+        # 入れた場所を知らせる（思った場所でなければ、利用者がレイヤーパネルで動かせるように）
+        self.iface.messageBar().pushInfo(
+            _BG_CS3D_NAME,
+            f'「{below}」のすぐ上に追加しました。' if below
+            else 'いちばん下に追加しました。ほかの地図に隠れている場合は、レイヤーパネルで上へ動かしてください。')
         self._update_bg_cs3d_btn_state()
         self._refresh_map_canvas()
 

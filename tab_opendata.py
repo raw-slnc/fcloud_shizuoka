@@ -27,10 +27,11 @@ from qgis.core import (
     QgsFileDownloader, QgsVectorLayerCache, QgsFeatureRequest, QgsGeometry,
 )
 from qgis.gui import (
-    QgsAttributeTableView, QgsAttributeTableModel, QgsAttributeTableFilterModel,
+    QgsAttributeTableModel, QgsAttributeTableFilterModel,
 )
 
 from . import si_export
+from . import table_export
 from .constants import (
     _FCDS_API_PACKAGE_SHOW, _FCDS_DATASETS, _FCDS_KEIKU_CODE, _FCDS_SHARED_SUBDIR,
     _FCDS_SELECTION_RGBA, _FCDS_SPECIES_COLORS, _FCDS_SPECIES_NORM, _FCDS_SPECIES_RULES,
@@ -663,15 +664,21 @@ class OpendataMixin:
         row.addWidget(self.btn_od_fetch_show)
         v.addLayout(row)
 
-        self.tbl_od = QgsAttributeTableView()
-        # 標準の属性テーブルは行番号のクリックでしか地物を選ばないので、
-        # 行単位の選択にして、クリック・十字キーで現在の行が変わったらその地物を選ぶ
-        from qgis.PyQt.QtWidgets import QAbstractItemView
+        # 中身は QGIS の属性テーブルのモデルだが、表は森林簿タブと同じふつうの表にする。
+        # QGIS の属性テーブル部品は、クリック・十字キーで行を選ばず、Ctrl+A でレイヤーの選択を変える
+        # （選択が変わると表を作り直すので、全選択の途中で部品が消えて落ちる）
+        from qgis.PyQt.QtWidgets import QAbstractItemView, QTableView
+        self.tbl_od = QTableView()
         self.tbl_od.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tbl_od.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tbl_od.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl_od.setAlternatingRowColors(True)
         self._od_table_fid = None      # 表で選んだ地物（QGIS の選択状態とは別に持つ）
-        self.tbl_od.setToolTip('地図で選んだ、表示中のレイヤーの地物'
-                               '（統計を求めないデータでは、計画図で選んだ小班の中にある地物）')
+        # ほかのタブの表と同じ操作（Ctrl+C・右クリックの「選択列をコピー」・Shift+ホイールの横送り）
+        self._enable_table_shortcuts(self.tbl_od)
+        self._register_table_export(
+            self.tbl_od, self._od_export_base_name, self._od_export_source, self._od_export_gpkg)
+        self.tbl_od.setToolTip('地図で選んだ、表示中のレイヤーの地物（ポリゴンは、何も選んでいなければ全件）')
         # 表の場所は、ベクタのデータなら属性の表、林相識別図（画像）ならその画像の情報を出す
         self.txt_od_rinso = QTextBrowser()
         self.txt_od_rinso.setOpenLinks(False)
@@ -1459,7 +1466,103 @@ class OpendataMixin:
         self._od_render_left()
         self._od_update_bottom_ts()
         self._od_update_si_button()
+        if shown is not None:
+            # データの範囲にズームする。ただし同じ範囲（計画区・市町・計測年・番号が同じ）で種類を
+            # 切り替えたときは、地図にその範囲が見えていれば動かさない（ほかの場所へ動かしていればズームする）。
+            # 取得の前に表示を片付けるので、同じ範囲かは表示中のデータではなく、最後にズームした範囲で見る
+            box = self._od_group_extent(grp)
+            canvas = self.iface.mapCanvas()
+            same = e['key'] == getattr(self, '_od_zoomed_key', None)
+            if box is not None and not (same and canvas.extent().intersects(box)):
+                box.scale(1.05)  # 端の地物が地図の枠にかからないよう少し広げる
+                canvas.setExtent(box)
+            self._od_zoomed_key = e['key']
+            self._od_activate_next_layer(shown, e['dataset'])
         self._refresh_map_canvas()
+
+    def _od_activate_next_layer(self, shown, dataset):
+        """「取得し表示」のあと、次に地図で選ぶレイヤーをアクティブにする。
+        メッシュ・単木ポイントは計画図で選んだ小班の範囲の統計を出すので、計画図レイヤー（パネル上部で
+        選んでいる gpkg・shp）の計画区（KEY1 の先頭3桁など）が表示したデータの計画区 dataset と同じなら
+        計画図レイヤーを、違う・無いなら表示したレイヤーにする。範囲で小班を探さないので、空間インデックスの
+        無い大きな shp でも待たない。ポリゴンは表示したレイヤー。林相識別図（画像）は変えない。"""
+        if not isinstance(shown, QgsVectorLayer):
+            return
+        target = shown
+        if getattr(self, '_od_layer_is_grid', False):
+            plan = self._connected_layer
+            if (plan is not None and not sip.isdeleted(plan) and plan.isValid()
+                    and self._od_keiku_of_layer(plan) == dataset):
+                target = plan
+        # 選ぶレイヤーの描画がオフなら（入っているグループがオフの場合も）オンにする。
+        # 見えないレイヤーをアクティブにしても、地図で選べないため
+        node = QgsProject.instance().layerTreeRoot().findLayer(target.id())
+        if node is not None and not node.isVisible():
+            node.setItemVisibilityCheckedParentRecursive(True)
+        self.iface.setActiveLayer(target)
+
+    # ------------------------------------------------------------------
+    # 表の右クリックの書き出し（table_export）
+    # ------------------------------------------------------------------
+
+    def _od_export_base_name(self):
+        layer = self._od_shown_layer()
+        return layer.name() if layer is not None else '森林資源情報'
+
+    def _od_export_source(self):
+        label = self._od_shown_label() if self._od_shown else ''
+        return f'G空間情報センター 静岡県森林資源解析データ {label}'.strip()
+
+    def _od_export_gpkg(self):
+        """表で選んだ地物を、全部の列（元の型）と形のまま GPKG に書き出す。"""
+        layer = self._od_shown_layer()
+        attr = self._od_attr
+        if layer is None or attr is None:
+            return
+        filt = attr[2]
+        fids = [filt.rowToId(filt.index(r, 0)) for r in table_export.selected_rows(self.tbl_od)]
+        if not fids:
+            return
+        target = table_export.ask_gpkg_target(
+            self, f'{layer.name()}-しぼりこみ', protect=[layer])
+        if target is None:
+            return
+        extra = list(zip(table_export.PROVENANCE_FIELDS,
+                         (self._od_export_source(), table_export.today())))
+        fields, feats, wkb = table_export.features_from_layer(layer, fids, extra)
+        # 「追加」で同じものかは、全部の列の値と形で見分ける（fid は書き出さないため）
+        done = table_export.write_and_add(self, target, fields, feats, layer.crs(), wkb)
+        if done:
+            self.iface.messageBar().pushSuccess(
+                'GPKGをエクスポート', table_export.done_text(target, *done))
+
+    def _od_group_extent(self, grp):
+        """表示したデータの範囲（グループの中のレイヤーの範囲を合わせたもの。地図の座標系）。
+        求められなければ None。ズームは「取得し表示」の操作なので、表の行を選んだときの
+        「画面ロック」「選択時のズームを無効化」は見ない。"""
+        from qgis.core import QgsCoordinateTransform, QgsCsException, QgsRectangle
+        canvas = self.iface.mapCanvas()
+        dest = canvas.mapSettings().destinationCrs()
+        box = None
+        for node in grp.findLayers():
+            lyr = node.layer()
+            if lyr is None or not lyr.isValid():
+                continue
+            ext = QgsRectangle(lyr.extent())
+            if ext.isEmpty():
+                continue
+            if lyr.crs().isValid() and dest.isValid() and lyr.crs() != dest:
+                try:
+                    ext = QgsCoordinateTransform(lyr.crs(), dest, QgsProject.instance()).transformBoundingBox(ext)
+                except QgsCsException:
+                    continue  # 地図の座標系に移せない範囲は使わない
+            if box is None:
+                box = ext
+            else:
+                box.combineExtentWith(ext)
+        if box is None or box.isEmpty():
+            return None
+        return box
 
     # ------------------------------------------------------------------
     # 地位指数マップの書き出し（si_export）
@@ -2062,7 +2165,7 @@ class OpendataMixin:
                 and getattr(self, '_od_table_mode', None) != 'plan_stats'
                 and _ZIP_LAYERS.get(self._od_shown[1], (None,) * 4)[3] == lname):
             self._od_show_data_stats()
-            self._od_set_status('計画図レイヤーで小班を選択すると、その小班にかかる地物を表に出します')
+            self._od_set_status('計画図レイヤーで小班を選択すると、その小班の範囲の統計を出します')
 
     def _od_stats_failed(self, key, lname, message):
         getattr(self, '_od_stats_running', set()).discard((key, lname))
@@ -2364,31 +2467,23 @@ class OpendataMixin:
         self._od_layer = layer
         if layer is None:
             return
-        self._od_layer_is_grid = self._od_is_grid_layer(layer)
+        self._od_layer_is_grid = self._od_is_grid_layer()
         layer.willBeDeleted.connect(lambda: self._od_set_attr_layer(None))
         # 地図での選択が変わったら表を出し直す（表の行選択とは連動させない）
         layer.selectionChanged.connect(self._od_on_layer_selection)
         self._od_refresh_table()
 
-    @staticmethod
-    def _od_is_grid_layer(layer):
-        """計画図の選択で絞るレイヤーか。20m（または10m）のセル・点・小さいポリゴン（小班ごとの集計、
-        樹冠）は絞る。樹種ごとにまとめた大きなポリゴンは対象範囲が広く、絞る意味がない。"""
-        from qgis.core import QgsWkbTypes
-        if layer.geometryType() != QgsWkbTypes.GeometryType.PolygonGeometry:
-            return True
-        areas = sorted(f.geometry().area() for f in layer.getFeatures(
-            QgsFeatureRequest().setLimit(200).setNoAttributes()))
-        if not areas:
-            return False
-        cells = sum(1 for a in areas if round(a) in (100, 400))
-        # 小班の面積はふつう数 ha まで。半分以上が 5 ha 未満なら小さいポリゴンとみなす
-        return cells >= len(areas) * 0.9 or areas[len(areas) // 2] < 50000
+    def _od_is_grid_layer(self):
+        """計画図の選択で絞るレイヤーか。統計を出すデータ（メッシュ・単木ポイント）は絞り、
+        それ以外（ポリゴン）は全件を表に出す。メッシュかどうかは統計と同じ判定（データの形）で決める。"""
+        spec, _cell_ha = self._od_stats_spec()
+        return spec is not None
 
     def _od_refresh_table(self):
-        """選んだものを表の場所に出す。表示中のレイヤーで地図から直接選んだ地物は表に、
-        計画図で選んだ小班は、その範囲の統計にする（後から選んだほうを出す）。
-        どちらも無ければデータ全体の統計を出す。"""
+        """選んだものを表の場所に出す。
+        メッシュ・単木ポイント：地図から直接選んだ地物は表に、計画図で選んだ小班はその範囲の統計にする
+        （後から選んだほうを出す）。どちらも無ければデータ全体の統計を出す。
+        ポリゴン：地図で選んだ地物を表に出す。何も選んでいなければ全件。"""
         layer = self._od_shown_layer()
         self._od_table_fid = None
         self._od_table_mode = None     # 表の場所：'direct'＝直接選んだ地物の表、'plan_stats'＝小班の範囲の統計
@@ -2417,7 +2512,12 @@ class OpendataMixin:
                 self._od_set_status('計画図レイヤーで小班を選択すると、その小班の範囲の統計を出します')
                 self._od_show_data_stats()  # 何も選んでいないときは、データ全体の統計を出す
                 return
-        self._od_build_table(layer, fids if grid else None, self._od_table_mode)
+        else:
+            # ポリゴンは森林簿タブと同じく、地図で選んだ地物だけを表に出す。何も選んでいなければ全件
+            direct = list(layer.selectedFeatureIds())
+            fids = direct or None
+            self._od_table_mode = 'direct' if direct else None
+        self._od_build_table(layer, fids, self._od_table_mode)
 
     def _od_build_table(self, layer, fids, mode):
         """表示中のレイヤーの属性の表を作る。fids が None なら全件。
@@ -2444,35 +2544,22 @@ class OpendataMixin:
         filt.setFilterMode(QgsAttributeTableFilterModel.FilterMode.ShowAll)
         self.tbl_od.setModel(filt)
         self.stack_od.setCurrentIndex(0)
-        # 属性テーブル標準の描画部品は、レイヤーで選択中の地物の行を選択色で塗る。森林簿タブと
-        # 同じく地図の選択を表の行に出さないよう、選択状態を見ない標準の描画部品にする
-        if getattr(self, '_od_plain_delegate', None) is None:
-            from qgis.PyQt.QtWidgets import QStyledItemDelegate
-            self._od_plain_delegate = QStyledItemDelegate(self.tbl_od)
-        self.tbl_od.setItemDelegate(self._od_plain_delegate)
-        # 標準の選択モデルは行の色を QGIS の選択状態で塗る。QGIS の選択を変えると大きなレイヤーの
-        # 描き直しが起きて重いので、表だけの選択モデルにして行の色を出す
+        # 表だけの選択（QGIS の選択状態は変えない）。部品と一緒に片付けるため、自分で作って持つ
         sel = QItemSelectionModel(filt, self.tbl_od)
         self.tbl_od.setSelectionModel(sel)
-        # 行番号のクリックは標準の処理で QGIS の選択状態を変えてしまうので、押せないようにする
-        # （行番号は何行目かを見るためだけに表示する）
-        self.tbl_od.verticalHeader().setSectionsClickable(False)
-        from qgis.PyQt.QtWidgets import QAbstractItemView
-        self.tbl_od.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.tbl_od.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         # GPKG の fid は行番号で足りるので出さない
         for col in range(filt.columnCount(QModelIndex())):
             if str(filt.headerData(col, Qt.Orientation.Horizontal,
                                    Qt.ItemDataRole.DisplayRole)).lower() == 'fid':
                 self.tbl_od.setColumnHidden(col, True)
         self._od_attr = (cache, model, filt, sel)
-        sel.currentRowChanged.connect(self._od_on_table_current_row)
+        sel.selectionChanged.connect(self._od_on_table_selection)
         if mode == 'direct':
             self._od_set_status(f'地図で選択中の{layer.name()}：{len(fids)} 件')
         elif mode == 'plan':
             self._od_set_status(f'選択中の小班の中にある{layer.name()}：{len(fids)} 件')
         else:
-            self._od_set_status(f'{layer.name()}（樹種ごとにまとめた形のため全件）：{layer.featureCount()} 件')
+            self._od_set_status(f'{layer.name()}（ポリゴンのため全件）：{layer.featureCount()} 件')
 
     def _od_on_plan_selection(self):
         """計画図レイヤーの選択が変わった（dock_widget から呼ばれる）。"""
@@ -2481,7 +2568,7 @@ class OpendataMixin:
         if self.cloud_tab.currentIndex() != _TAB_INDEX or self._od_shown_layer() is None:
             return
         if not getattr(self, '_od_layer_is_grid', True):
-            return  # まとめた形のポリゴンは計画図の選択で絞らない
+            return  # ポリゴン（メッシュでないデータ）は計画図の選択で絞らない
         layer = self._od_shown_layer()
         plan = self._connected_layer
         try:
@@ -2503,9 +2590,9 @@ class OpendataMixin:
         self._od_render_left()
 
     def _od_on_layer_selection(self, selected, deselected, clear_and_select):
-        """地図で表示中のレイヤーの選択が変わった。森林簿タブと同じく、地図の選択は表の行選択と
-        連動させない（赤いハイライト・位置合わせは、表で行を選んだときだけ行う）。
-        地図で直接選んだら、小班を選んでいてもその地物を表に出し直す（後から選んだほうを出す）。"""
+        """地図で表示中のレイヤーの選択が変わった。森林簿タブと同じく、地図で選んだ地物を表に出し直し、
+        表の行選択とは連動させない（赤いハイライト・位置合わせは、表で行を選んだときだけ行う）。
+        メッシュ・単木ポイントは、小班を選んでいても地図で直接選んだ地物を出す（後から選んだほうを出す）。"""
         if getattr(self, '_od_clearing_layer_selection', False):
             return  # 小班を選んだときの選択解除（表は呼び出し元で出し直す）
         layer = self._od_shown_layer()
@@ -2532,39 +2619,31 @@ class OpendataMixin:
                 self._od_table_source = None
             self._od_refresh_table()
         else:
-            # まとめた形のポリゴンは表が全件なので、地図で選んだ地物の行を選んで、そこまで表を送る
-            ids = list(selected or []) or list(layer.selectedFeatureIds())
-            self._od_select_table_row(ids[-1] if ids else None)
+            # ポリゴンは計画図の選択で絞らないので、小班の選択には触れずに表だけ出し直す
+            # （地図で選んだ地物だけ。選択を外したら全件に戻す）
+            self._od_refresh_table()
         self._od_render_left(focus_left=True)
 
-    def _od_select_table_row(self, fid):
-        """表の中で地物 fid の行を選び、そこまで表を送る（地図で選んだとき）。fid が None なら行の選択を外す。
-        地図で選んだ地物なので、地図のハイライト・移動はしない（左パネルの表示だけ変える）。"""
+    def _od_on_table_selection(self, *_args):
+        """表の行の選択が変わった（クリック・Shift/Ctrl+クリック・ドラッグ・十字キー・Ctrl+A）。
+        森林簿タブと同じく、選ばれている中で一番上の行の地物を、QGIS の選択状態は変えずに
+        赤い枠でハイライトして位置を合わせ、左パネルに出す。"""
         attr = self._od_attr
         if attr is None:
             return
-        _cache, _model, filt, sel = attr
-        if fid is None:
-            sel.clear()
+        filt, sel = attr[2], attr[3]
+        if not sel.hasSelection():
+            # 選択が無くなったらハイライトと左パネルの地物を外す
+            self._od_table_fid = None
+            self._clear_selection_highlights()
+            self._od_render_left()
             return
-        index = filt.fidToIndex(fid)
-        if not index.isValid():
-            return
-        self._od_row_from_map = True
-        try:
-            sel.setCurrentIndex(index, QItemSelectionModel.SelectionFlag.ClearAndSelect
-                                | QItemSelectionModel.SelectionFlag.Rows)
-        finally:
-            self._od_row_from_map = False
-        self.tbl_od.scrollTo(index)
+        # 選ばれた行の一覧（selectedRows）は作らない。Ctrl+A で全行分になり、重くなるため
+        top = min(rng.top() for rng in sel.selection())
+        fid = filt.rowToId(filt.index(top, 0))
+        if fid == self._od_table_fid:
+            return  # 一番上の行が変わらない（下の行を足した・外した）ときは地図を動かさない
         self._od_table_fid = fid
-
-    def _od_on_table_current_row(self, current, previous):
-        """クリック・十字キーで現在の行が変わった。QGIS の選択状態は変えず、
-        赤い枠でハイライトして位置を合わせる。"""
-        if self._od_attr is None or not current.isValid():
-            return
-        self._od_table_fid = self._od_attr[2].rowToId(current)
         self._od_apply_table_row()
 
     def _od_apply_table_row(self):
@@ -2572,14 +2651,12 @@ class OpendataMixin:
         if layer is None or self._od_table_fid is None or self.cloud_tab.currentIndex() != _TAB_INDEX:
             return
         self._clear_selection_highlights()
-        # 地図で選んだ地物の行を選んだときは、地図はそのまま（左パネルに出すだけ）。
-        # 表で選んだときは赤くハイライトして位置を合わせる。まとめた形のポリゴンも同じで、
+        # 表で選んだ地物を赤くハイライトして位置を合わせる。
         # 「画面ロック」「選択時のズームを無効化」がオンならその設定に従う
-        if not getattr(self, '_od_row_from_map', False):
-            f = next(layer.getFeatures(QgsFeatureRequest().setFilterFid(self._od_table_fid)), None)
-            if f is not None and f.hasGeometry():
-                self._add_selection_highlight(f.geometry(), layer.crs())
-                self._zoom_to_selection_highlights()
+        f = next(layer.getFeatures(QgsFeatureRequest().setFilterFid(self._od_table_fid)), None)
+        if f is not None and f.hasGeometry():
+            self._add_selection_highlight(f.geometry(), layer.crs())
+            self._zoom_to_selection_highlights()
         self._od_render_left(focus_left=True)
 
     def _od_remove_display(self):

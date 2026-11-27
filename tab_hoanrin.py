@@ -129,6 +129,10 @@ class HoanrinMixin:
 
         self.tbl_hoanrin = self._make_table(
             ['大字', '字', '地番', '保安林種', '面積(ha)', 'GPKG面積(ha)', '面積割合', '一致データの有無'])
+        # 右クリックの書き出しは CSV だけ。台帳は形を持たず、計画図の小班を地番で照合した形は
+        # 出るところと出ないところがあるので、GPKG にはしない
+        self._register_table_export(
+            self.tbl_hoanrin, lambda: '保安林台帳', lambda: '静岡県森林クラウド 保安林台帳')
         v.addWidget(self.tbl_hoanrin, 1)
 
         bottom_row = QHBoxLayout()

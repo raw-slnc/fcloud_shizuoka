@@ -16,6 +16,7 @@ from qgis.core import (
     QgsProject, QgsPointXY, QgsFeatureRequest,
 )
 
+from . import table_export
 from .constants import (
     _API_BASE, _TOGGLE_BTN_QSS_ONOFF,
     _PRIMARY_FIELDS, _HISTORY_FIELDS, _MORINBO_OLD_CD_TO_CITY, _SHINRINBO_COL_WIDTHS,
@@ -213,6 +214,9 @@ class ShinrinboMixin:
         self.tbl_shinrinbo.setWordWrap(False)
         # ピクセルスクロール／Shift+ホイール水平／Ctrl+C・右クリックでコピー
         self._enable_table_shortcuts(self.tbl_shinrinbo)
+        self._register_table_export(
+            self.tbl_shinrinbo, lambda: '森林簿', self._shinrinbo_export_source,
+            self._shinrinbo_export_gpkg)
 
         v.addWidget(self.tbl_shinrinbo, 1)
 
@@ -464,6 +468,56 @@ class ShinrinboMixin:
         QMessageBox.information(
             self, 'CSVエクスポート',
             f'{rows}件を保存しました。\n\n{path}')
+
+    # ------------------------------------------------------------------
+    # 表の右クリックの書き出し（table_export）
+    # ------------------------------------------------------------------
+
+    def _shinrinbo_export_source(self):
+        """CSV の取得元の列：表に出している森林簿の出どころ。"""
+        if isinstance(self.tbl_shinrinbo.model(), _ShinrinboApiModel):
+            return '静岡県森林クラウド 森林簿'
+        layer = self._connected_layer
+        name = layer.name() if layer is not None and not sip.isdeleted(layer) else ''
+        return f'計画図レイヤー {name}'.strip()
+
+    def _shinrinbo_export_gpkg(self):
+        """表で選んだ行の小班を、計画図レイヤーのデータ（全部の列・形）のまま GPKG に書き出す。
+        書き出したものも計画図レイヤーとして選べるので、引き続き森林クラウドから取れる。
+        森林クラウドの行で、対応する小班が計画図レイヤーに無いものは、計画図のデータが無いので書き出さない。"""
+        layer = self._connected_layer
+        if layer is None or sip.isdeleted(layer) or not layer.isValid():
+            return
+        model = self.tbl_shinrinbo.model()
+        rows = table_export.selected_rows(self.tbl_shinrinbo)
+        fids, missing = [], 0
+        if isinstance(model, _ShinrinboLayerModel):
+            fids = [model.fid(r) for r in rows]
+        elif isinstance(model, _ShinrinboApiModel):
+            row_features = getattr(self, '_shinrinbo_row_features', [])
+            for r in rows:
+                feat = row_features[r] if 0 <= r < len(row_features) else None
+                if feat is None:
+                    missing += 1
+                else:
+                    fids.append(feat.id())
+        # 整理番号違いなどで同じ小班が何行にも出ていても、小班は1つだけ書く
+        fids = list(dict.fromkeys(fids))
+        if not fids:
+            QMessageBox.information(self, 'GPKGをエクスポート',
+                                    '選んだ行に、計画図レイヤーの小班がありません。')
+            return
+        target = table_export.ask_gpkg_target(
+            self, f'{layer.name()}-しぼりこみ', protect=[layer])
+        if target is None:
+            return
+        fields, feats, wkb = table_export.features_from_layer(layer, fids)
+        # 「追加」で同じ小班かは、計画図の全部の列の値と形で見分ける
+        done = table_export.write_and_add(self, target, fields, feats, layer.crs(), wkb)
+        if done:
+            note = f'{missing:,} 行は計画図レイヤーに小班が無いため書き出していません' if missing else ''
+            self.iface.messageBar().pushSuccess(
+                'GPKGをエクスポート', table_export.done_text(target, *done, unit='小班', note=note))
 
     def _apply_shinrinbo_col_widths(self):
         """列幅を、列ごとに決めた幅（_SHINRINBO_COL_WIDTHS の文字列が入る幅）にする。
