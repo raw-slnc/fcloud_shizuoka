@@ -34,7 +34,7 @@ from . import si_export
 from . import table_export
 from .constants import (
     _FCDS_API_PACKAGE_SHOW, _FCDS_DATASETS, _FCDS_KEIKU_CODE, _FCDS_SHARED_SUBDIR,
-    _FCDS_SELECTION_RGBA, _FCDS_SPECIES_COLORS, _FCDS_SPECIES_NORM, _FCDS_SPECIES_RULES,
+    _FCDS_SPECIES_COLORS, _FCDS_SPECIES_NORM, _FCDS_SPECIES_RULES,
     _FCDS_TYPES,
 )
 
@@ -82,8 +82,14 @@ def _classify_areas(areas):
     return {'shape': 'polygon', 'cell': None}
 
 
+def _is_stand_summary(fmt):
+    """樹種の列の形式（_FCDS_SPECIES_RULES の名前）が、県が小班ごとに集計したデータのものか。"""
+    return bool(fmt) and fmt.startswith('小班集計')
+
+
 def _shape_label(info):
-    """データの形の表示名（メッシュ（20m×20m）／ポリゴン）。"""
+    """データの形の表示名（メッシュ（20m×20m）／ポリゴン）。
+    メッシュの無いデータの樹種ポリゴン・小班集計の名前は、_od_shape_label で付ける。"""
     if info and info.get('shape') == 'grid':
         cell = info.get('cell')
         return f'メッシュ（{cell}m×{cell}m）' if cell else 'メッシュ'
@@ -147,15 +153,20 @@ class _ConvertWorker(QThread):
         return gdal.OpenEx(vz + '/' + shp, gdal.OF_VECTOR,
                            open_options=['ENCODING=' + self._shp_encoding(gdal, vz + '/' + shp)])
 
-    def _classify_folders(self, gdal, vz, files):
-        """ZIP の中の各フォルダのデータの形（メッシュかポリゴンか）。先頭の地物の面積だけを見る（変換しない）。"""
+    def _classify_folders(self, gdal, vz, files, real=None):
+        """ZIP の中の各フォルダのデータの形（メッシュかポリゴンか）。先頭の地物の面積だけを見る（変換しない）。
+        樹種の列の形式（format）も列の名前から決めておく。メッシュの無いデータで、まだ変換していないポリゴンが
+        樹種ポリゴンか小班集計かを、種類の欄で見分けられるように。"""
         shapes = {}
         for t in _SHAPE_FOLDERS:
             shp = self._find_shp(files, t)
             if shp is None:
                 continue
-            src = self._open_shp(gdal, vz, shp)
+            # real：照合に使う名前 → ZIP の中の実際の名前（下調べで、文字化けした名前を直して照合したとき）
+            src = self._open_shp(gdal, vz, (real or {}).get(shp, shp))
             lyr = src.GetLayer(0)
+            defn = lyr.GetLayerDefn()
+            rule = _species_rule([defn.GetFieldDefn(i).GetName() for i in range(defn.GetFieldCount())])
             areas = []
             for f in lyr:
                 g = f.GetGeometryRef()
@@ -164,7 +175,7 @@ class _ConvertWorker(QThread):
                 if len(areas) >= 300:
                     break
             src = None
-            shapes[t] = _classify_areas(areas)
+            shapes[t] = {**_classify_areas(areas), 'format': rule[0] if rule else ''}
         return shapes
 
     def _convert_vectors(self, gdal, job, result):
@@ -180,6 +191,18 @@ class _ConvertWorker(QThread):
             result['shapes'] = shapes
             folder = next((t for t in _SHAPE_FOLDERS
                            if shapes.get(t, {}).get('shape') == job['want']), None)
+            no_grid = not any(i.get('shape') == 'grid' for i in shapes.values() if i)
+            if job['want'] == 'polygon' and no_grid:
+                # メッシュの無いデータ：ポリゴンに当たるのは小班集計（メッシュ相当は樹種ポリゴン）
+                folder = next((t for t in _SHAPE_FOLDERS if shapes.get(t, {}).get('shape') == 'polygon'
+                               and _is_stand_summary(shapes[t].get('format'))), folder)
+            if folder is None and job['want'] == 'grid' and any(shapes.values()):
+                # メッシュの無いデータ（小山町 R1 など）：メッシュの代わりになる樹種ポリゴン（小班集計でないポリゴン）を
+                # 取り出す。取得し直さずに済むように、同じ ZIP から
+                folder = next((t for t in _SHAPE_FOLDERS if shapes.get(t, {}).get('shape') == 'polygon'
+                               and not _is_stand_summary(shapes[t].get('format'))), None)
+                if folder is not None:
+                    result['substituted'] = True
             if folder is None:
                 result['missing'] = job['want']
                 types = []
@@ -331,39 +354,75 @@ class _StatsWorker(QThread):
 
     # レイヤーごとの集計（合計する項目, 平均する項目）。樹種は 樹種_統一 → 解析樹種 → 樹種 の順に探す。
     # 項目ごとに、ZIP によって違う列名を並べ、上から順にある列で求める。
-    # 「名前#」は末尾 1〜3 の列の和（小班ごとの集計の第1〜第3樹種）、「a*b」は列の積
+    # 「#」の入った名前は、# を 1〜3 にした列の和（小班ごとの集計の第1〜第3樹種・林相。
+    # 「合計材積#」＝合計材積1〜3、「第#_合計材」＝第1_合計材〜第3_合計材）、「a*b」は列の積
     _SPEC = {
         'メッシュ': (
-            {'合計材積': ('合計材積', '材積合計', '合計材積#'),
-             '立木本数': ('立木本数', '立木本数#', '立木密度*面積_ha'),
-             '面積_ha': ('面積_ha', '面積ha', '小班面積')},
+            {'合計材積': ('合計材積', '材積合計', '合計材積#', '第#_合計材'),
+             '立木本数': ('立木本数', '立木本数#', '第#_立木本', '立木密度*面積_ha'),
+             '面積_ha': ('面積_ha', '面積ha', '小班面積', '第#_面積_h', '第#_面積ha')},
             {'平均樹高': ('平均樹高', '樹高'), '平均直径': ('平均直径', '胸高直径')}),
         '単木ポイント': (
             {'単木材積': ('単木材積', '材積')},
             {'樹高': ('樹高',), '胸高直径': ('胸高直径', '胸高直')}),
     }
+    # 小班ごとの集計の平均（第1〜第3樹種・林相の平均を、立木本数で重み付けして求める）。
+    # 項目ごとに（平均の列, 本数の列）を並べ、上から順にある列で求める
+    _STAND_AVG = {
+        '平均樹高': (('平均樹高#', '立木本数#'), ('第#_平均樹', '第#_立木本')),
+        '平均直径': (('平均直径#', '立木本数#'), ('第#_平均DB', '第#_立木本'), ('第#_平均胸', '第#_立木本')),
+    }
+    # 小班ごとの集計の、第1〜第3樹種・林相ごとの（材積の列, 面積の列）
+    _STAND_AREA = (('合計材積#', '面積_ha#'), ('第#_合計材', '第#_面積_h'), ('第#_合計材', '第#_面積ha'))
+    # 単木ポイントで、同じ位置に樹種の違う点がこの割合以上あれば、立木1本ごとのデータではないと判断する
+    _OVERLAP_RATIO = 0.1
     # 統計の求め方の版。変えたら、取得済みの記録に残した統計を求め直す
     # 4：統計を出すかどうか・集計の決まりを、レイヤー名でなくデータの形（メッシュ）で決める
-    _VERSION = 4
+    # 5：小班集計（第#_合計材 などの列）の統計、単木ポイントの同じ位置の重なりを数える
+    _VERSION = 5
 
     @staticmethod
-    def _forest_area_expr(sums, cols):
-        """対象の森林（材積の入っているところ）の面積の式。小班ごとの集計は第1〜第3樹種ごとに見る。"""
-        parts = [f'CASE WHEN IFNULL("合計材積{i}", 0) > 0 THEN IFNULL("面積_ha{i}", 0) ELSE 0 END'
-                 for i in (1, 2, 3) if f'合計材積{i}' in cols and f'面積_ha{i}' in cols]
-        if parts:
-            return ' + '.join(parts)
+    def _numbered(name, cols):
+        """「#」の入った列名を 1〜3 にした列のうち、ある列の (番号, 列名)。"""
+        return [(i, name.replace('#', str(i))) for i in (1, 2, 3) if name.replace('#', str(i)) in cols]
+
+    @classmethod
+    def _forest_area_expr(cls, sums, cols):
+        """対象の森林（材積の入っているところ）の面積の式。小班ごとの集計は第1〜第3樹種・林相ごとに見る。"""
+        for vol_name, area_name in cls._STAND_AREA:
+            vols = dict(cls._numbered(vol_name, cols))
+            areas = dict(cls._numbered(area_name, cols))
+            parts = [f'CASE WHEN IFNULL("{vols[i]}", 0) > 0 THEN IFNULL("{areas[i]}", 0) ELSE 0 END'
+                     for i in (1, 2, 3) if i in vols and i in areas]
+            if parts:
+                return ' + '.join(parts)
         vol, area = sums.get('合計材積'), sums.get('面積_ha')
         if vol and area:
             return f'CASE WHEN ({vol}) > 0 THEN {area} ELSE 0 END'
         return None
 
-    @staticmethod
-    def _source_expr(alts, cols):
+    @classmethod
+    def _stand_avg_exprs(cls, cols):
+        """小班ごとの集計の平均（本数による加重平均）の式 [(項目, 本数×値の和の式, 本数の和の式)]。"""
+        out = []
+        for key, alts in cls._STAND_AVG.items():
+            for val_name, n_name in alts:
+                vals = dict(cls._numbered(val_name, cols))
+                ns = dict(cls._numbered(n_name, cols))
+                idx = [i for i in (1, 2, 3) if i in vals and i in ns]
+                if idx:
+                    out.append((key,
+                                ' + '.join(f'IFNULL("{ns[i]}", 0) * IFNULL("{vals[i]}", 0)' for i in idx),
+                                ' + '.join(f'IFNULL("{ns[i]}", 0)' for i in idx)))
+                    break
+        return out
+
+    @classmethod
+    def _source_expr(cls, alts, cols):
         """項目を求める SQL の式。どの列も無ければ None。"""
         for a in alts:
-            if a.endswith('#'):
-                parts = [f'IFNULL("{a[:-1]}{i}", 0)' for i in (1, 2, 3) if f'{a[:-1]}{i}' in cols]
+            if '#' in a:
+                parts = [f'IFNULL("{c}", 0)' for _i, c in cls._numbered(a, cols)]
                 if parts:
                     return ' + '.join(parts)
             elif '*' in a:
@@ -388,6 +447,7 @@ class _StatsWorker(QThread):
                 if (e := cls._source_expr(alts, cols))]
         if spec == 'メッシュ' and cell_ha and '面積_ha' not in dict(sums):
             sums.append(('面積_ha', repr(float(cell_ha))))
+        wavgs = []  # 小班ごとの集計の加重平均 [(項目, 本数×値の和, 本数の和)]
         if spec == 'メッシュ':
             # haあたり・平均の分母は対象の森林（材積の入っているセル・樹種）にする。
             # 広葉樹などのセルは材積・本数・樹高が 0 で、土地の面積で割ると値が薄まる
@@ -397,18 +457,28 @@ class _StatsWorker(QThread):
             vol = dict(sums).get('合計材積')
             if vol:
                 avgs = [(k, f'CASE WHEN ({vol}) > 0 THEN {e} END') for k, e in avgs]
+            # 小班ごとの集計は、第1〜第3樹種・林相の平均を本数で重み付けして平均する
+            have = dict(avgs)
+            wavgs = [w for w in cls._stand_avg_exprs(cols) if w[0] not in have]
         sel = (['COUNT(*)'] + [f'SUM({e})' for _, e in sums]
-               + [f'AVG({e})' for _, e in avgs])
+               + [f'AVG({e})' for _, e in avgs]
+               + [f'SUM({e})' for _, ne, ce in wavgs for e in (ne, ce)])
         # SQL に入るのはプラグインで決めたレイヤー名・項目・条件と、データの列名だけ（利用者の入力は入らない）
         row = con.execute(f'SELECT {", ".join(sel)} FROM "{lname}"{where}').fetchone()  # nosec B608
         out = {'v': cls._VERSION, 'count': row[0], 'sum': {}, 'avg': {}, 'species': []}
         # 小班ごとの集計（メッシュの代わりに入っている ZIP がある）は、数える単位が小班
-        if 'KEY1' in cols and ('解析樹種1' in cols or '第1_林相名' in cols):
+        if ('KEY1' in cols and '解析樹種1' in cols) or '第1_林相名' in cols:
             out['unit'] = '小班'
         for i, (k, _) in enumerate(sums):
             out['sum'][k] = row[1 + i]
         for i, (k, _) in enumerate(avgs):
             out['avg'][k] = row[1 + len(sums) + i]
+        base = 1 + len(sums) + len(avgs)
+        for i, (k, _ne, _ce) in enumerate(wavgs):
+            num, den = row[base + 2 * i], row[base + 2 * i + 1]
+            out['avg'][k] = num / den if den else None
+        if wavgs:
+            out['avg_weighted'] = True  # 平均は本数による加重平均
         sp = next((c for c in ('樹種_統一', '解析樹種', '樹種') if c in cols), None)
         if sp:
             out['species'] = [
@@ -432,22 +502,42 @@ class _StatsWorker(QThread):
             con = sqlite3.connect(uri, uri=True)
             try:
                 out = self._aggregate(con, self.lname, spec=self.spec, cell_ha=self.cell_ha)
+                if self.spec == '単木ポイント':
+                    out['overlap'] = self._point_overlap(con, self.lname)
                 tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 fp_src = self.fp_src if self.fp_src in tables else None
             finally:
                 con.close()
             if fp_src:
-                out['footprint'] = self._grid_footprint(fp_src)
+                out['footprint'] = self._grid_footprint(self.gpkg, fp_src)
                 out['footprint_src'] = fp_src
             self.finished_ok.emit(self.key, self.lname, out)
         except Exception as e:  # noqa: BLE001 - 集計できなくても表示は続けられるので理由だけ伝える
             self.failed.emit(self.key, self.lname, str(e))
 
-    def _grid_footprint(self, lname, cell=20.0):
+    @staticmethod
+    def _point_overlap(con, lname):
+        """単木ポイントのうち、同じ位置に樹種の違う点が重なっているところの数 {'places', 'points'}。
+        位置は空間索引（R木）の座標で見る（形状は読まない）。求められなければ None。"""
+        cols = {r[1] for r in con.execute(f'PRAGMA table_info("{lname}")')}
+        sp = next((c for c in ('樹種_統一', '解析樹種', '樹種') if c in cols), None)
+        row = con.execute('SELECT column_name FROM gpkg_geometry_columns WHERE table_name = ?',
+                          (lname,)).fetchone()
+        if sp is None or row is None:
+            return None
+        # SQL に入るのはデータの表・列の名前だけ（利用者の入力は入らない）
+        r = con.execute(
+            f'SELECT COUNT(*), IFNULL(SUM(n), 0) FROM ('  # nosec B608
+            f'SELECT COUNT(*) AS n FROM "rtree_{lname}_{row[0]}" AS r JOIN "{lname}" AS t ON t.rowid = r.id '
+            f'GROUP BY r.minx, r.miny HAVING COUNT(DISTINCT t."{sp}") > 1)').fetchone()
+        return {'places': r[0], 'points': r[1]}
+
+    @staticmethod
+    def _grid_footprint(gpkg, lname, cell=20.0):
         """面のレイヤー（メッシュ・樹種ポリゴン）のある範囲の形（WKT、座標系はレイヤーのもの）。
         地物を1つずつ形としてまとめると重いので、20m の画像に焼き付けてから輪郭を取る。"""
         from osgeo import gdal, ogr
-        src = gdal.OpenEx(self.gpkg, gdal.OF_VECTOR)
+        src = gdal.OpenEx(gpkg, gdal.OF_VECTOR)
         lyr = src.GetLayerByName(lname)
         xmin, xmax, ymin, ymax = lyr.GetExtent()
         w = max(1, int(round((xmax - xmin) / cell)))
@@ -487,11 +577,15 @@ class _PlanStatsWorker(QThread):
     # 焼き付ける画像の画素数の上限。超えるときは画素を粗くする（境界の振り分けがおおよそになる）
     _MAX_PIXELS = 25_000_000
 
-    def __init__(self, gen, gpkg, lname, wkbs, extent, fp_wkb=None, spec=None, cell_ha=None):
+    def __init__(self, gen, gpkg, lname, wkbs, extent, fp_wkb=None, spec=None, cell_ha=None,
+                 inner_points=False):
         super().__init__()
         self.gen, self.gpkg, self.lname = gen, gpkg, lname
         # 集計の決まり（_StatsWorker._SPEC のキー）。None なら統計を求めず、選んだ地物を返す（ポリゴン）
         self.spec, self.cell_ha = spec, cell_ha
+        # True：外接範囲の中心でなく、面の内側に必ず来る点で振り分ける（小班集計。曲がった形・細長い形・
+        # 分かれた面では、外接範囲の中心が面の外に出て、隣の小班に入ってしまうため）
+        self.inner_points = inner_points
         self.wkbs = wkbs        # 小班の形（データの座標系の WKB）
         self.extent = extent    # 小班の外接範囲 (xmin, ymin, xmax, ymax)
         self.fp_wkb = fp_wkb    # データのある範囲の形（無ければ None。面積を範囲の中に限るのに使う）
@@ -579,6 +673,9 @@ class _PlanStatsWorker(QThread):
                 area_ha = inside * res * res / 10000
 
                 con.execute('CREATE TEMP TABLE _fcds_sel (fid INTEGER PRIMARY KEY)')
+                inner = self._inner_points(ogr) if self.inner_points else {}
+                if self.cancelled:
+                    return
                 keep = []
                 n = len(rows)
                 step = max(1, n // 25)
@@ -587,8 +684,9 @@ class _PlanStatsWorker(QThread):
                         if self.cancelled:
                             return
                         self.progress.emit(self.gen, 60 + int(25 * i / n), '小班の中にあるものを振り分け中')
-                    col = int(((x1 + x2) / 2 - gx) // res)
-                    row = int((gy - (y1 + y2) / 2) // res)
+                    px, py = inner.get(fid, ((x1 + x2) / 2, (y1 + y2) / 2))
+                    col = int((px - gx) // res)
+                    row = int((gy - py) // res)
                     if 0 <= col < w and 0 <= row < h and mask[row * w + col] >= 2:
                         keep.append((fid,))
                 self.progress.emit(self.gen, 85, '集計中')
@@ -613,6 +711,278 @@ class _PlanStatsWorker(QThread):
         except Exception as e:  # noqa: BLE001 - 集計できなくても表示は続けられるので理由だけ伝える
             if not self.cancelled:
                 self.failed.emit(self.gen, str(e))
+
+    def _inner_points(self, ogr):
+        """小班の外接範囲にかかる地物の、面の内側に必ず来る点 {fid: (x, y)}。"""
+        xmin, ymin, xmax, ymax = self.extent
+        ds = ogr.Open(self.gpkg)
+        out = {}
+        try:
+            lyr = ds.GetLayerByName(self.lname)
+            lyr.SetSpatialFilterRect(xmin, ymin, xmax, ymax)
+            lyr.SetIgnoredFields([lyr.GetLayerDefn().GetFieldDefn(i).GetName()
+                                  for i in range(lyr.GetLayerDefn().GetFieldCount())])
+            for f in lyr:
+                if self.cancelled:
+                    break
+                g = f.GetGeometryRef()
+                if g is None or g.IsEmpty():
+                    continue
+                p = g.PointOnSurface()
+                if p is not None and not p.IsEmpty():
+                    out[f.GetFID()] = (p.GetX(), p.GetY())
+        finally:
+            ds = None
+        return out
+
+
+class _RangeCombo(QComboBox):
+    """「集計範囲」の欄。開くたびに選択肢を作り直す（レイヤーパネルの並び・追加・削除をそのまま映す）。"""
+
+    def __init__(self, before_popup, parent=None):
+        super().__init__(parent)
+        self._before_popup = before_popup
+
+    def showPopup(self):  # noqa: N802 - Qt の関数名
+        self._before_popup()
+        super().showPopup()
+
+
+class _SpeciesPlanWorker(QThread):
+    """計画図で選んだ小班の範囲の、林相（樹種ポリゴン）ごとの面積と、単木ポイントの本数・材積を求める。
+    wkbs が None なら、データ全体（樹種ポリゴンの範囲すべて）で求め、計画図との重なりに使う範囲の形も添える。
+    小班と樹種ポリゴンを同じ画像に焼き付け、画素を数えて面積を出す。単木ポイントは空間索引の位置で、
+    その画素が小班の中か、林相が点の樹種と合うかを見る。形状どうしの判定をしないので軽い。"""
+    finished_ok = pyqtSignal(int, dict)  # (世代, 統計)
+    failed = pyqtSignal(int, str)
+    progress = pyqtSignal(int, int, str)  # (世代, 進み具合 0〜100, いまの段階)
+
+    _MAX_PIXELS = 25_000_000  # 焼き付ける画像の画素数の上限（_PlanStatsWorker と同じ）
+    _CHUNK = 200_000          # 単木ポイントを一度に読む件数
+
+    def __init__(self, gen, gpkg, poly_lname, point_lname, wkbs, extent, match_species=None):
+        super().__init__()
+        self.gen, self.gpkg = gen, gpkg
+        self.poly_lname = poly_lname    # 樹種ポリゴンのレイヤー名
+        self.point_lname = point_lname  # 単木ポイントのレイヤー名（無ければ None）
+        self.wkbs = wkbs                # 小班の形（データの座標系の WKB）。None ならデータ全体
+        self.extent = extent            # 小班の外接範囲 (xmin, ymin, xmax, ymax)。None なら樹種ポリゴンの範囲
+        # 点の樹種と林相が合うものだけを数えるか。None なら単木ポイントの重なりを数えて決める
+        # （立木1本ごとのデータでないと判断したときだけ合わせる）
+        self.match_species = match_species
+        self.cancelled = False
+
+    def run(self):
+        import math
+        import sqlite3
+        try:
+            import numpy as np
+            from pathlib import Path
+            from osgeo import gdal, ogr
+            gdal.UseExceptions()
+            whole = self.wkbs is None
+            src = ogr.Open(self.gpkg)
+            pl = src.GetLayerByName(self.poly_lname)
+            if self.extent is None:
+                exmin, exmax, eymin, eymax = pl.GetExtent()
+                self.extent = (exmin, eymin, exmax, eymax)
+            xmin, ymin, xmax, ymax = self.extent
+            area = max(xmax - xmin, 1.0) * max(ymax - ymin, 1.0)
+            res = max(1.0, math.sqrt(area / self._MAX_PIXELS))
+            w = max(1, int(math.ceil((xmax - xmin) / res)))
+            h = max(1, int(math.ceil((ymax - ymin) / res)))
+            gt = (xmin, res, 0, ymax, 0, -res)
+            mem = gdal.GetDriverByName('MEM')
+            inside = None  # 小班の中の画素（データ全体なら None＝すべて）
+            if not whole:
+                self.progress.emit(self.gen, 0, '小班を焼き付け中')
+                plan = mem.Create('', w, h, 1, gdal.GDT_Byte)
+                plan.SetGeoTransform(gt)
+                # メモリ上のベクタは、GDAL 3.11 より前は Memory、以後は MEM という名前
+                drv = ogr.GetDriverByName('Memory') or ogr.GetDriverByName('MEM')
+                vds = drv.CreateDataSource('plan')
+                vl = vds.CreateLayer('plan', geom_type=ogr.wkbMultiPolygon)
+                for wkb in self.wkbs:
+                    f = ogr.Feature(vl.GetLayerDefn())
+                    f.SetGeometry(ogr.CreateGeometryFromWkb(wkb))
+                    vl.CreateFeature(f)
+                # 既定（ALL_TOUCHED なし）では、中心が小班の中にある画素だけが焼き付けられる
+                gdal.RasterizeLayer(plan, [1], vl, burn_values=[1])
+                inside = np.frombuffer(plan.GetRasterBand(1).ReadRaster(), dtype=np.uint8).astype(bool)
+                vds = plan = None
+                if self.cancelled:
+                    return
+
+            # 樹種ポリゴンを、林相（樹種_統一）ごとの番号で焼き付ける（0＝林相の無いところ）
+            self.progress.emit(self.gen, 20, '林相を焼き付け中')
+            names = sorted({f.GetField('樹種_統一') or '不明' for f in pl})
+            pl.ResetReading()
+            pl.SetSpatialFilterRect(xmin, ymin, xmax, ymax)
+            sp = mem.Create('', w, h, 1, gdal.GDT_Byte)
+            sp.SetGeoTransform(gt)
+            for code, name in enumerate(names[:254], start=1):
+                if self.cancelled:
+                    return
+                # SQL に入るのは決まった列名と、データの値（引用符を重ねて埋め込む）だけ
+                val = name.replace("'", "''")
+                pl.SetAttributeFilter("\"樹種_統一\" IS NULL OR \"樹種_統一\" = ''" if name == '不明'
+                                      else f"\"樹種_統一\" = '{val}'")
+                gdal.RasterizeLayer(sp, [1], pl, burn_values=[code])
+            pl.SetAttributeFilter(None)
+            species = np.frombuffer(sp.GetRasterBand(1).ReadRaster(), dtype=np.uint8)
+            sp = src = None
+            px_ha = res * res / 10000
+            counts = np.bincount(species if whole else species[inside], minlength=len(names) + 1)
+            rinso = sorted(((names[c - 1], float(n) * px_ha) for c, n in enumerate(counts) if c and n),
+                           key=lambda x: -x[1])
+            covered = float(counts[1:].sum()) * px_ha
+            out = {'res': res, 'area_ha': covered if whole else float(inside.sum()) * px_ha,
+                   'covered_ha': covered, 'rinso': rinso}
+            if self.cancelled:
+                return
+            if whole:
+                # 計画図との重なり（市町・林班・小班数）に使う、データのある範囲の形
+                self.progress.emit(self.gen, 30, 'データのある範囲を調べ中')
+                out['footprint'] = _StatsWorker._grid_footprint(self.gpkg, self.poly_lname)
+                out['footprint_src'] = self.poly_lname
+                if self.cancelled:
+                    return
+
+            if self.point_lname:
+                self.progress.emit(self.gen, 40, '単木ポイントを読み込み中')
+                uri = Path(self.gpkg).resolve().as_uri() + '?mode=ro'  # 読むだけ（書き込まない）
+                con = sqlite3.connect(uri, uri=True)
+                try:
+                    out['points'] = self._points(con, np, inside, species, names, xmin, ymax, res, w, h)
+                finally:
+                    con.close()
+            if not self.cancelled:
+                self.finished_ok.emit(self.gen, out)
+        except Exception as e:  # noqa: BLE001 - 集計できなくても表示は続けられるので理由だけ伝える
+            if not self.cancelled:
+                self.failed.emit(self.gen, str(e))
+
+    def _points(self, con, np, inside, species, names, x0, y1, res, w, h):
+        """選んだ範囲の単木ポイントの、樹種ごとの本数・材積・樹高と胸高直径の和。"""
+        lname = self.point_lname
+        cols = {r[1] for r in con.execute(f'PRAGMA table_info("{lname}")')}
+        sp_col = next((c for c in ('樹種_統一', '解析樹種', '樹種') if c in cols), None)
+        geom = con.execute('SELECT column_name FROM gpkg_geometry_columns WHERE table_name = ?',
+                           (lname,)).fetchone()
+        if sp_col is None or geom is None:
+            return None
+        match = self.match_species
+        if match is None:
+            self.progress.emit(self.gen, 40, '単木ポイントの重なりを数え中')
+            ov = _StatsWorker._point_overlap(con, lname)
+            n_all = con.execute(f'SELECT COUNT(*) FROM "{lname}"').fetchone()[0]  # nosec B608
+            match = bool(ov and n_all and ov['points'] >= n_all * _StatsWorker._OVERLAP_RATIO)
+        sums, avgs = _StatsWorker._SPEC['単木ポイント']
+        vol = _StatsWorker._source_expr(sums['単木材積'], cols) or '0'
+        hgt = _StatsWorker._source_expr(avgs['樹高'], cols) or 'NULL'
+        dbh = _StatsWorker._source_expr(avgs['胸高直径'], cols) or 'NULL'
+        code = {n: i for i, n in enumerate(names, start=1)}
+        xmax, ymin = x0 + w * res, y1 - h * res
+        bbox = 'WHERE r.maxx >= ? AND r.minx <= ? AND r.maxy >= ? AND r.miny <= ?'
+        rtree = f'"rtree_{lname}_{geom[0]}"'
+        # 進み具合（50〜99%）を、読んだ点の数で出すために、範囲の中の点の数を先に数える
+        total = con.execute(f'SELECT COUNT(*) FROM {rtree} AS r {bbox}',  # nosec B608
+                            (x0, xmax, ymin, y1)).fetchone()[0] or 1
+        self.progress.emit(self.gen, 50, '単木ポイントを振り分け中')
+        # SQL に入るのはデータの表・列の名前と、プラグインで決めた式だけ（利用者の入力は入らない）
+        cur = con.execute(
+            f'SELECT r.minx, r.miny, t."{sp_col}", {vol}, {hgt}, {dbh} '  # nosec B608
+            f'FROM {rtree} AS r JOIN "{lname}" AS t ON t.rowid = r.id {bbox}',
+            (x0, xmax, ymin, y1))
+        by = {}  # 樹種 → [本数, 材積, 樹高の和, 樹高の数, 直径の和, 直径の数]
+        dropped = 0
+        done = 0
+        while True:
+            if self.cancelled:
+                return None
+            rows = cur.fetchmany(self._CHUNK)
+            if not rows:
+                break
+            done += len(rows)
+            self.progress.emit(self.gen, 50 + min(49, done * 49 // total), '単木ポイントを振り分け中')
+            for x, y, s, v, ht, d in rows:
+                c = int((x - x0) // res)
+                r = int((y1 - y) // res)
+                if not (0 <= c < w and 0 <= r < h):
+                    continue
+                i = r * w + c
+                if inside is not None and not inside[i]:
+                    continue
+                if match and species[i] != code.get(s, -1):
+                    dropped += 1  # 林相と樹種が合わない点（同じ木を別の樹種で計算した点）
+                    continue
+                b = by.setdefault(s or '不明', [0, 0.0, 0.0, 0, 0.0, 0])
+                b[0] += 1
+                b[1] += v or 0
+                if ht is not None:
+                    b[2] += ht
+                    b[3] += 1
+                if d is not None:
+                    b[4] += d
+                    b[5] += 1
+        return {'match': match, 'dropped': dropped, 'by': by}
+
+
+class _ShapeProbeWorker(QThread):
+    """一覧の番号ごとに、ZIP の中のフォルダのデータの形（メッシュかポリゴンか）と樹種の列の形式を調べる。
+    ZIP 全体は取得せず、HTTP の範囲指定で ZIP の目次と各 Shapefile の先頭だけを読む（1件 数秒）。
+    取得する前から「種類」の欄を、そのデータに合わせて出せるように。"""
+    found = pyqtSignal(str, str, dict)  # (番号のキー, ZIP のリソースID, {フォルダ: 形})
+    _PARALLEL = 6  # 同時に調べる数（1件は数秒で、ほとんどが通信の待ち時間）
+
+    # ZIP の中を見る処理は、取得のときの変換と同じものを使う
+    _find_shp = staticmethod(_ConvertWorker._find_shp)
+    _shp_encoding = staticmethod(_ConvertWorker._shp_encoding)
+    _open_shp = _ConvertWorker._open_shp
+    _classify_folders = _ConvertWorker._classify_folders
+
+    def __init__(self, items):
+        super().__init__()
+        self.items = items  # [(番号のキー, ZIP のリソースID, ZIP の URL)]
+        self.cancelled = False
+
+    def _probe(self, url):
+        from osgeo import gdal
+        gdal.UseExceptions()
+        # ZIP 内の日本語ファイル名は Shift_JIS（取得のときの変換と同じ。この処理のスレッドだけに効かせる）
+        gdal.SetThreadLocalConfigOption('CPL_ZIP_ENCODING', 'CP932')
+        if self.cancelled:
+            return None
+        vz = '/vsizip//vsicurl/' + url
+        raw = [f for f in gdal.ReadDirRecursive(vz) or [] if f.lower().endswith('.shp')]
+        # 同じ ZIP を前に文字コードの指定なしで読んでいると、GDAL が覚えている名前が文字化けしたまま
+        # （CP437 として読んだ Shift_JIS）になる。照合は直した名前で行い、開くときは元の名前を使う
+        real = {}
+        for f in raw:
+            try:
+                fixed = f.encode('cp437').decode('cp932')
+            except (UnicodeEncodeError, UnicodeDecodeError):
+                fixed = f
+            real[fixed] = f
+        return self._classify_folders(gdal, vz, list(real), real)
+
+    def run(self):
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        with ThreadPoolExecutor(max_workers=self._PARALLEL) as pool:
+            futures = {pool.submit(self._probe, url): (key, vid) for key, vid, url in self.items}
+            for fut in as_completed(futures):
+                if self.cancelled:
+                    for f in futures:
+                        f.cancel()
+                    return
+                key, vid = futures[fut]
+                try:
+                    shapes = fut.result()
+                except Exception as e:  # noqa: BLE001 - 調べられなければ、これまでどおり取得のときに調べる
+                    print(f'[fcloud] 種類の下調べができません（{key}）: {e}')
+                    shapes = None
+                if shapes and not self.cancelled:
+                    self.found.emit(key, vid, shapes)
 
 
 class OpendataMixin:
@@ -650,8 +1020,15 @@ class OpendataMixin:
         self.combo_od_type = QComboBox()  # 選択肢は番号（解析範囲）ごとに作る（_od_fill_types）
         self.combo_od_type.setToolTip(
             'メッシュは格子（10m・20m 四方）のデータ、ポリゴンはそれ以外の形のデータ。\n'
+            'メッシュの無い解析範囲では、ポリゴンを樹種ポリゴン・小班集計（県が小班ごとに集計したもの）に分けて出す。\n'
             '林相識別図は 0.5m の画像で、1件あたり数百MB〜2GB程度あります')
         row.addWidget(self.combo_od_type)
+        row.addWidget(QLabel('集計範囲:'))
+        self.combo_od_range = _RangeCombo(self._od_fill_range)
+        self.combo_od_range.setToolTip(self._OD_RANGE_TIP)
+        self.combo_od_range.setEnabled(False)  # データを表示するまでは使えない
+        self.combo_od_range.addItem('計画図レイヤー', '')
+        row.addWidget(self.combo_od_range)
         row.addWidget(QLabel('番号:'))
         self.combo_od_no = QComboBox()
         self.combo_od_no.setToolTip('計測年度－番号（解析範囲にかかる市町）')
@@ -741,7 +1118,8 @@ class OpendataMixin:
         self.combo_od_keiku.currentIndexChanged.connect(lambda _: self._od_fill_no())
         self.combo_od_no.activated.connect(lambda _: self._od_render_left(focus_left=True))
         self.combo_od_no.currentIndexChanged.connect(lambda _: (self._od_fill_types(), self._od_render_left()))
-        self.combo_od_type.activated.connect(lambda _: self._od_render_left(focus_left=True))
+        self.combo_od_type.activated.connect(self._od_on_type_chosen)
+        self.combo_od_range.currentIndexChanged.connect(lambda _: self._od_on_range_changed())
         self.chk_od_outline.toggled.connect(lambda _: self._od_on_outline_setting())
         self.spin_od_outline.editingFinished.connect(self._od_on_outline_setting)
         self._od_fill_keiku()
@@ -813,10 +1191,12 @@ class OpendataMixin:
                 if self._od_catalog:
                     self._od_fill_keiku()
                     self._od_set_status(f'保存済みの一覧を読み込みました（{len(self._od_catalog)} 件）')
+                    self._od_start_probe()
         self._od_apply_layer_keiku()
         if self._od_left_saved is None:
             self._od_left_saved = (list(self._cloud_info_parts), self._cloud_owner_feat)
         self.left_tab.setTabText(1, '資源情報')
+        self._od_fill_range()
         self._od_refresh_table()
         self._od_render_left()
         self._od_update_buttons()
@@ -992,6 +1372,13 @@ class OpendataMixin:
         errors = [p['error'] for p in self._od_catalog_parts if 'error' in p]
         entries = [p for p in self._od_catalog_parts if 'error' not in p]
         if entries:
+            # 前の一覧で調べたデータの形は、ZIP が変わっていなければ引き継ぐ
+            prev = {(e['key'], (e.get('vec') or {}).get('id'), (e.get('vec') or {}).get('size')):
+                    (e.get('vec') or {}).get('shapes') for e in self._od_catalog or []}
+            for e in entries:
+                v = e.get('vec')
+                if v and prev.get((e['key'], v.get('id'), v.get('size'))):
+                    v['shapes'] = prev[(e['key'], v.get('id'), v.get('size'))]
             self._od_catalog = entries
             p = self._od_catalog_cache_path()
             if p:
@@ -1005,6 +1392,68 @@ class OpendataMixin:
             self._od_set_status('一覧の取得に一部失敗：' + ' / '.join(errors), warn=True)
         else:
             self._od_set_status(f'一覧を更新しました（{len(entries)} 件）')
+        self._od_start_probe()
+
+    # ------------------------------------------------------------------
+    # データの形の下調べ（取得する前に、ZIP の中のフォルダの形を調べておく）
+    # ------------------------------------------------------------------
+
+    def _od_probe_shapes_of(self, key):
+        """一覧で下調べした、番号 key の ZIP の中のフォルダの形 {フォルダ: 形}。無ければ None。"""
+        e = next((x for x in self._od_catalog or [] if x.get('key') == key), None)
+        return ((e or {}).get('vec') or {}).get('shapes') or None
+
+    def _od_shapes_of(self, key):
+        """番号 key の ZIP の中のフォルダの形 ({フォルダ: 形}, すべて見たか)。
+        取得のときに見たもの（取得済みの記録）、無ければ一覧で下調べしたもの。"""
+        rec = self._od_load_index().get(key) if key else None
+        if rec and rec.get('shapes_complete'):
+            return rec.get('shapes') or {}, True
+        probe = self._od_probe_shapes_of(key) if key else None
+        if probe:
+            return {**probe, **((rec or {}).get('shapes') or {})}, True
+        return (rec or {}).get('shapes') or {}, False
+
+    def _od_start_probe(self):
+        """形がまだわからない番号の ZIP を、裏で下調べする（一覧を読み込んだ・更新したとき）。"""
+        if getattr(self, '_od_shutting_down', False):
+            return
+        worker = getattr(self, '_od_probe_worker', None)
+        if worker is not None and worker.isRunning():
+            return
+        idx = self._od_load_index()
+        items = [(e['key'], e['vec'].get('id') or '', e['vec']['url']) for e in self._od_catalog or []
+                 if e.get('vec') and e['vec'].get('url') and not e['vec'].get('shapes')
+                 and not (idx.get(e['key']) or {}).get('shapes_complete')]
+        if not items:
+            return
+        # 選んでいる番号を先に調べる
+        current = self.combo_od_no.currentData()
+        items.sort(key=lambda it: it[0] != current)
+        worker = _ShapeProbeWorker(items)
+        # 終わるまで参照を持っておく（実行中の QThread が捨てられると QGIS ごと落ちる）
+        _OD_ORPHANED_WORKERS.add(worker)
+        worker.finished.connect(lambda w=worker: _OD_ORPHANED_WORKERS.discard(w))
+        worker.found.connect(self._od_on_probe_found)
+        self._od_probe_worker = worker
+        worker.start()
+
+    def _od_on_probe_found(self, key, vid, shapes):
+        if getattr(self, '_od_shutting_down', False):
+            return
+        e = next((x for x in self._od_catalog or [] if x.get('key') == key), None)
+        if e is None or not e.get('vec') or (e['vec'].get('id') or '') != vid:
+            return  # 調べているあいだに一覧が変わった
+        e['vec']['shapes'] = shapes
+        p = self._od_catalog_cache_path()
+        if p and os.path.isdir(os.path.dirname(p)):
+            try:
+                with open(p, 'w', encoding='utf-8') as f:
+                    json.dump(self._od_catalog, f, ensure_ascii=False)
+            except OSError:
+                pass  # 次に一覧を読んだときに調べ直すだけ
+        if self.combo_od_no.currentData() == key and not self._od_current_job:
+            self._od_fill_types()
 
     @staticmethod
     def _od_parse_package(pkg, keiku, ds_id):
@@ -1067,35 +1516,66 @@ class OpendataMixin:
         'grid'・'polygon'：まだわからないもの（ZIP を取得したときに形を見てフォルダを決める）。
         'points'・'rinso'：単木ポイント・林相識別図。"""
         rec = self._od_load_index().get(key) if key else None
+        known_shapes, complete = self._od_shapes_of(key)  # complete：ZIP の中のフォルダの形をすべて見たか
         shapes = {}
-        complete = False  # ZIP の中のフォルダの形をすべて見たか
-        if rec:
-            complete = bool(rec.get('shapes_complete'))
-            for f in _SHAPE_FOLDERS:
-                info = (rec.get('shapes') or {}).get(f) or self._od_layer_shape(key, f)
-                if info:
-                    shapes[f] = info
+        for f in _SHAPE_FOLDERS:
+            info = known_shapes.get(f) or (self._od_layer_shape(key, f) if rec else None)
+            if info:
+                shapes[f] = info
         items = []
         for kind, label in _FCDS_TYPES:
             if kind not in ('grid', 'polygon'):
                 items.append((label, kind))
                 continue
             known = [f for f in _SHAPE_FOLDERS if shapes.get(f, {}).get('shape') == kind]
-            items += [(label, f'{kind}@{f}') for f in known]
+            if kind == 'grid' and len(known) > 1:
+                # 2つのフォルダがどちらもメッシュのもの（静岡市 R3_5）：同じ格子で、森林資源量集計ポリゴン（mesh）が
+                # 樹種ポリゴンの項目をすべて持ち、材積なども持つので、そちらだけを出す
+                known = ['mesh'] if 'mesh' in known else known[:1]
+            # メッシュの無いデータのポリゴンは「樹種ポリゴン」「小班集計」の順に出す
+            named = [(self._od_shape_label(key, f, shapes[f]) if kind == 'polygon' else label, f'{kind}@{f}')
+                     for f in known]
+            items += sorted(named, key=lambda it: it[0] == '小班集計')
             if not known and not complete:
                 items.append((label, kind))
         return items
 
+    @staticmethod
+    def _od_type_role(text):
+        """種類の表示名の役割。'base'：メッシュ・樹種ポリゴン（メッシュの無いデータではメッシュ相当）、
+        'poly'：ポリゴン・小班集計。それ以外は None。"""
+        if text.startswith('メッシュ') or text == '樹種ポリゴン':
+            return 'base'
+        if text in ('ポリゴン', '小班集計'):
+            return 'poly'
+        return None
+
+    def _od_on_type_chosen(self, _index):
+        """種類の欄をご本人が選んだ：番号を切り替えても、これを保つ。"""
+        self._od_type_chosen = (self.combo_od_type.currentText(), self.combo_od_type.currentData() or '')
+        self._od_render_left(focus_left=True)
+
     def _od_fill_types(self):
         """「種類」の欄を、選んでいる番号（解析範囲）のデータに合わせて作り直す。直前に選んでいた種類は保つ。"""
-        prev = self.combo_od_type.currentData() or ''
+        # ご本人が種類の欄で選んだもの（_od_on_type_chosen）を保つ。その種類の無い番号で仮に別のものを
+        # 出しても、ある番号に戻れば選んだものに戻す
+        chosen = getattr(self, '_od_type_chosen', None)
+        if chosen:
+            prev_text, prev = chosen
+        else:
+            prev_text, prev = self.combo_od_type.currentText(), self.combo_od_type.currentData() or ''
+        prev_role = self._od_type_role(prev_text)
         items = self._od_type_items(self.combo_od_no.currentData())
         combo = self.combo_od_type
         combo.blockSignals(True)
         combo.clear()
         for text, data in items:
             combo.addItem(text, data)
-        i = combo.findData(prev)
+        # 役割で保つ：メッシュ ↔ 樹種ポリゴン（基礎）、ポリゴン ↔ 小班集計。メッシュの有無で同じ data
+        # （polygon@species）が別の役割になるので、data より先に役割で合わせる
+        i = next((n for n, (t, _d) in enumerate(items) if prev_role and self._od_type_role(t) == prev_role), -1)
+        if i < 0:
+            i = combo.findData(prev)
         if i < 0:
             kind = prev.split('@')[0]
             i = next((n for n, (_t, d) in enumerate(items) if d.split('@')[0] == kind), 0)
@@ -1179,12 +1659,25 @@ class OpendataMixin:
             need = True
         else:
             need = _ZIP_LAYERS[t][3] not in got.get('layers', [])
+        types = [t] if t in _ZIP_LAYERS else []
+        # メッシュの無いデータの樹種ポリゴンは、単木ポイントが無いと統計がそろわないので、一緒に取得するよう案内する
+        if self._od_species_lacks_points(e['key'], t):
+            if need:
+                if self._od_ask_points('fetch', self._OD_POINTS_FETCH_TEXT):
+                    types.append('points')
+            elif self._od_ask_points('show', (
+                    'この解析範囲にはメッシュが無いため、本数・材積・樹高・胸高直径などの統計は'
+                    '単木ポイントから出します。単木ポイントを取得していないので、樹種ポリゴンの統計が完全ではありません。\n\n'
+                    '単木ポイントを取得しますか？（データの ZIP'
+                    f'（{(self._od_size_text([e["vec"]] if e["vec"] else []) or "容量不明").replace("合計 ", "")}）'
+                    'を取得し直します）')):
+                need, types = True, ['points']
         if not need:
             self._od_show(e, t)   # 取得済み
             return
         tmp = os.path.join(shared, '_download')
         job = {'key': e['key'], 'entry': e, 'type': t,
-               'types': [t] if t in _ZIP_LAYERS else [], 'want': want,
+               'types': types, 'want': want,
                'gpkg': os.path.join(shared, e['key'] + '.gpkg'),
                'rinso_dir': os.path.join(shared, 'rinso', e['key']),
                'downloads': [], 'zip_rinso': []}
@@ -1200,6 +1693,48 @@ class OpendataMixin:
         self._od_current_job = job
         self._od_update_buttons()
         self._od_next_download()
+
+    _OD_POINTS_FETCH_TEXT = (
+        'この解析範囲にはメッシュが無いため、本数・材積・樹高・胸高直径などの統計は'
+        '単木ポイントから出します。樹種ポリゴンだけでは、統計が完全になりません。\n\n'
+        '単木ポイントも一緒に取得しますか？（同じ ZIP から取り出すので、ダウンロードは増えません）')
+
+    _OD_POINTS_ASK_KEYS = {
+        'fetch': 'fcloud_shizuoka/od_points_with_species_on_fetch',  # 樹種ポリゴンを取得するとき
+        'show': 'fcloud_shizuoka/od_points_with_species_on_show',    # 取得済みの樹種ポリゴンを表示するとき
+    }
+
+    def _od_species_lacks_points(self, key, t):
+        """メッシュの無いデータ（小山町 R1 など）の樹種ポリゴンで、同じ番号の単木ポイントを取得していないか。"""
+        if t not in _SHAPE_FOLDERS or not self._od_no_mesh(key):
+            return False
+        if self._od_shape_label(key, t) != '樹種ポリゴン':
+            return False
+        rec = self._od_load_index().get(key) or {}
+        return _ZIP_LAYERS['points'][3] not in rec.get('layers', [])
+
+    def _od_ask_points(self, which, text):
+        """単木ポイントも取得するかを聞く。True なら取得する。
+        「次回から表示しない」を付けて答えたときは、その答えを覚えて、次からは聞かずにそうする。"""
+        key = self._OD_POINTS_ASK_KEYS[which]
+        saved = QSettings().value(key, '', type=str)
+        if saved in ('yes', 'no'):
+            return saved == 'yes'
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle('森林資源情報')
+        box.setText(text)
+        ok = box.addButton('単木ポイントも取得' if which == 'fetch' else '単木ポイントを取得',
+                           QMessageBox.ButtonRole.AcceptRole)
+        box.addButton('取得しない', QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(ok)
+        chk = QCheckBox('次回から表示しない（いまの答えを次からも使う）')
+        box.setCheckBox(chk)
+        box.exec()
+        answer = box.clickedButton() is ok
+        if chk.isChecked():
+            QSettings().setValue(key, 'yes' if answer else 'no')
+        return answer
 
     def _od_next_download(self):
         if self._od_shutting_down:
@@ -1277,7 +1812,6 @@ class OpendataMixin:
         if self._od_shutting_down:
             return
         job = self._od_current_job
-        self._od_cleanup_downloads(job)
         idx = self._od_load_index()
         old = idx.get(job['key'], {})
         e = job['entry']
@@ -1289,8 +1823,10 @@ class OpendataMixin:
             'layers': layers,
             'formats': {**old.get('formats', {}), **result.get('formats', {})},
             # ZIP の中のフォルダごとのデータの形（メッシュかポリゴンか）。ZIP の中を見たときはすべてのフォルダがわかる
-            'shapes': {**old.get('shapes', {}), **result.get('shapes', {})},
-            'shapes_complete': bool(old.get('shapes_complete') or 'shapes' in result),
+            'shapes': {**(self._od_probe_shapes_of(job['key']) or {}), **old.get('shapes', {}),
+                       **result.get('shapes', {})},
+            'shapes_complete': bool(old.get('shapes_complete') or 'shapes' in result
+                                    or self._od_probe_shapes_of(job['key'])),
             'rasters': sorted(set(old.get('rasters', [])) | {
                 os.path.relpath(p, self._od_shared_dir()) for p in result['rasters']}),
             'fetched_at': datetime.datetime.now().strftime('%Y-%m-%d %H:%M'),
@@ -1298,14 +1834,37 @@ class OpendataMixin:
         }
         self._od_save_index(idx)
         self._od_current_job = self._od_downloader = None
+        t = result.get('type') or job['type']
+        if result.get('substituted'):
+            # メッシュの代わりに樹種ポリゴンを取り出した：単木ポイントも同じ ZIP から取り出すか聞く
+            # （統計をそろえるのに要る）。取り出すなら、ZIP を消さずにもう一度変換する
+            if (self._od_species_lacks_points(job['key'], t) and job.get('zip_vec')
+                    and os.path.exists(job['zip_vec']) and self._od_ask_points('fetch', self._OD_POINTS_FETCH_TEXT)):
+                again = {**job, 'type': t, 'types': ['points'], 'want': None, 'downloads': [], 'zip_rinso': []}
+                self._od_current_job = again
+                self._od_update_buttons()
+                self._od_start_convert(again)
+                return
+        self._od_cleanup_downloads(job)
         self._od_fill_types()  # 形がわかったので、「種類」の欄をこのデータに合わせる
+        if t in _SHAPE_FOLDERS:
+            # 表示するデータを種類の欄でも選んでおく（メッシュの代わりに樹種ポリゴンを出したときなど）
+            i = self.combo_od_type.findData(f'polygon@{t}')
+            if i < 0:
+                i = self.combo_od_type.findData(f'grid@{t}')
+            if i >= 0:
+                self.combo_od_type.blockSignals(True)
+                self.combo_od_type.setCurrentIndex(i)
+                self.combo_od_type.blockSignals(False)
         if result.get('missing'):
             label = dict(_FCDS_TYPES).get(result['missing'], '')
             self._od_set_status(f'このデータには{label}がありません', warn=True)
             self._od_render_left()
             self._od_update_buttons()
             return
-        self._od_show(e, result.get('type') or job['type'])
+        self._od_show(e, t)
+        if result.get('substituted'):
+            self._od_set_status('この解析範囲にはメッシュが無いため、メッシュの代わりになる樹種ポリゴンを表示しました')
 
     def _od_job_failed(self, msg):
         if self._od_shutting_down:
@@ -1328,6 +1887,9 @@ class OpendataMixin:
     def _od_cancel_all(self):
         """プラグイン終了時：進行中の取得を止め、属性テーブルを外す。"""
         self._od_shutting_down = True
+        probe = getattr(self, '_od_probe_worker', None)
+        if probe is not None:
+            probe.cancelled = True
         self._od_cancel_plan_stats()
         self._od_set_attr_layer(None)
         downloader = self._od_downloader
@@ -1489,9 +2051,12 @@ class OpendataMixin:
         if not isinstance(shown, QgsVectorLayer):
             return
         target = shown
-        if getattr(self, '_od_layer_is_grid', False):
+        if getattr(self, '_od_layer_is_grid', False) or getattr(self, '_od_layer_is_species', False):
+            custom = self._od_custom_range_layer()
             plan = self._connected_layer
-            if (plan is not None and not sip.isdeleted(plan) and plan.isValid()
+            if custom is not None:
+                target = custom  # 集計範囲に選んだレイヤーで範囲を選ぶ
+            elif (plan is not None and not sip.isdeleted(plan) and plan.isValid()
                     and self._od_keiku_of_layer(plan) == dataset):
                 target = plan
         # 選ぶレイヤーの描画がオフなら（入っているグループがオフの場合も）オンにする。
@@ -1669,12 +2234,12 @@ class OpendataMixin:
                 self._od_add_missing_categories(r)
         if t != 'points':
             self._od_apply_outline_rule(lyr)
-        # 選択の色：「選択された地物の色を上書き」（半透明の黄色）。プロジェクトの選択の色に左右されない
+        # 選択の色：「選択された地物の色を上書き」で、計画図レイヤーと同じ色（プロジェクトの選択色の塗り35%）にそろえる。
+        # このプラグインが表示して片付けるレイヤーなので、元の設定は覚えない
         if hasattr(lyr, 'selectionProperties'):
             from qgis.core import Qgis
-            from qgis.PyQt.QtGui import QColor
             sp = lyr.selectionProperties()
-            sp.setSelectionColor(QColor(*_FCDS_SELECTION_RGBA))
+            sp.setSelectionColor(self._plugin_selection_color())
             sp.setSelectionRenderingMode(Qgis.SelectionRenderingMode.CustomColor)
 
     def _od_apply_outline_rule(self, lyr):
@@ -1686,8 +2251,9 @@ class OpendataMixin:
             return
         key = QgsSymbolLayer.Property.StrokeStyle
         if self.chk_od_outline.isChecked():
+            # 地図の縮尺は 1:5,000 にしても 5000.000000000006 のように端数が付くので、丸めてから比べる
             prop = QgsProperty.fromExpression(
-                f"CASE WHEN @map_scale <= {self.spin_od_outline.value()} THEN 'no' ELSE 'solid' END")
+                f"CASE WHEN round(@map_scale) <= {self.spin_od_outline.value()} THEN 'no' ELSE 'solid' END")
         else:
             prop = QgsProperty()
         for i, cat in enumerate(r.categories()):
@@ -1778,16 +2344,15 @@ class OpendataMixin:
             plan_key = f'{plan.source()}|{plan.subsetString()}'
         except RuntimeError:
             return None, False, '', None  # 計画図レイヤーが削除済み
-        cached = rec.get('overlap') or {}
-        if cached.get('key') == plan_key:
-            return cached, True, cached.get('src', ''), None
         footprint = fp_crs = None
         src = ''
-        for lname, st in (rec.get('stats') or {}).items():
-            if st.get('footprint'):
-                footprint, fp_crs = QgsGeometry.fromWkt(st['footprint']), 'EPSG:6676'
-                src = f"{self._od_lname_label(key, st.get('footprint_src', lname))}のある範囲"
-                break
+        wkt, fp_lname = self._od_record_footprint(key, rec)
+        if wkt:
+            footprint, fp_crs = QgsGeometry.fromWkt(wkt), 'EPSG:6676'
+            src = f"{self._od_lname_label(key, fp_lname)}のある範囲"
+        cached = rec.get('overlap') or {}
+        if cached.get('key') == plan_key and (footprint is None or cached.get('src') == src):
+            return cached, True, cached.get('src', ''), None
         if footprint is None and rec.get('rasters'):
             paths = [os.path.join(shared, rel) for rel in rec['rasters']
                      if os.path.exists(os.path.join(shared, rel))]
@@ -2065,7 +2630,8 @@ class OpendataMixin:
 
     def _od_stats_spec(self):
         """表示中のデータの統計の決まり (集計の決まり, 1セルの面積 ha)。
-        統計を出すのはデータの形がメッシュのものと単木ポイント。ポリゴンは (None, None)。"""
+        統計を出すのはデータの形がメッシュのものと単木ポイント、小班集計。ほかのポリゴンは (None, None)。
+        小班集計はメッシュと同じ項目で集計する（集計の決まりはメッシュ。数える単位は小班）。"""
         if not self._od_shown:
             return None, None
         key, t = self._od_shown
@@ -2075,13 +2641,53 @@ class OpendataMixin:
         if info and info.get('shape') == 'grid':
             cell = info.get('cell')
             return 'メッシュ', (cell * cell / 10000 if cell else None)
+        if self._od_is_stand_summary():
+            return 'メッシュ', None
         return None, None
+
+    def _od_record_footprint(self, key, rec, prefer=None):
+        """統計と一緒に記録した、データのある範囲の形 (WKT, 範囲を作ったレイヤー名)。無ければ (None, None)。
+        prefer（表示中のデータのレイヤー名）の範囲、次に基礎のデータ（メッシュ、メッシュの無いデータでは
+        樹種ポリゴン）の範囲を優先する。"""
+        base = self._od_base_lname(key, rec)
+        stats = sorted((rec.get('stats') or {}).items(),
+                       key=lambda kv: (kv[1].get('footprint_src', kv[0]) != prefer,
+                                       kv[1].get('footprint_src', kv[0]) != base))
+        for lname, st in stats:
+            if st.get('footprint') and not self._od_stale_footprint(key, rec, lname, st):
+                return st['footprint'], st.get('footprint_src', lname)
+        return None, None
+
+    def _od_stale_footprint(self, key, rec, lname, st):
+        """単木ポイントの統計の、データのある範囲が、今の決まり（_od_footprint_src）と違うレイヤーで作られたか。
+        メッシュの無いデータ（小山町 R1 など）で、以前は小班集計の範囲で作っていたもの。"""
+        if lname != _ZIP_LAYERS['points'][3] or not st.get('footprint') or not self._od_no_mesh(key):
+            return False
+        return st.get('footprint_src') != self._od_footprint_src(key, 'points', rec)
+
+    def _od_base_lname(self, key, rec):
+        """番号のデータの範囲を表す基礎のデータのレイヤー名。メッシュ、メッシュの無いデータ（小山町 R1 など）では
+        樹種ポリゴン（小班集計は集計済みのデータなので使わない）。取得していなければ None。"""
+        no_mesh = self._od_no_mesh(key)
+        for f in _SHAPE_FOLDERS:
+            lname = _ZIP_LAYERS[f][3]
+            if lname not in rec.get('layers', []):
+                continue
+            info = self._od_layer_shape(key, f)
+            if info and info.get('shape') == 'grid':
+                return lname
+            if no_mesh and not _is_stand_summary(self._od_format(key, f)):
+                return lname
+        return None
 
     def _od_footprint_src(self, key, t, rec):
         """計画図との重なりに使う範囲を作るレイヤー。メッシュはそれ自身、単木ポイントは同じ GPKG の面のデータ
-        （メッシュを優先。点からは範囲の形を作りにくいので、面のデータで代える）。"""
+        （基礎のデータを優先。点からは範囲の形を作りにくいので、面のデータで代える）。"""
         if t != 'points':
             return _ZIP_LAYERS[t][3]
+        base = self._od_base_lname(key, rec)
+        if base:
+            return base
         folders = [f for f in _SHAPE_FOLDERS if _ZIP_LAYERS[f][3] in rec.get('layers', [])]
         folders.sort(key=lambda f: (self._od_layer_shape(key, f) or {}).get('shape') != 'grid')
         return _ZIP_LAYERS[folders[0]][3] if folders else None
@@ -2110,6 +2716,8 @@ class OpendataMixin:
         stats = (rec.get('stats') or {}).get(lname)
         if stats is not None and stats.get('v') != _StatsWorker._VERSION:
             stats = None  # 求め方が古い統計は求め直す
+        if stats is not None and self._od_stale_footprint(key, rec, lname, stats):
+            stats = None  # データのある範囲を、今の決まりと違うレイヤーで作った統計は求め直す
         # 計画図との重なりは同じ番号のデータで共通（どれか1つで求めてあれば使う）
         plan, has_plan, src, missing = None, False, '', None
         if stats is not None:
@@ -2139,17 +2747,57 @@ class OpendataMixin:
         """GPKG のレイヤー名（県のフォルダの区分）を、画面に出す名前（メッシュ／ポリゴン／単木ポイント）にする。"""
         folder = next((t for t, v in _ZIP_LAYERS.items() if v[3] == lname), None)
         if folder in _SHAPE_FOLDERS:
-            return _shape_label(self._od_layer_shape(key, folder))
+            return self._od_shape_label(key, folder)
         return dict((k, label) for k, label in _FCDS_TYPES).get(folder, lname)
 
     def _od_shown_label(self):
-        """表示中のデータの表示名（メッシュ（20m×20m）／ポリゴン／単木ポイント／林相識別図）。"""
+        """表示中のデータの表示名（メッシュ（20m×20m）／小班集計／ポリゴン／単木ポイント／林相識別図）。"""
         if not self._od_shown:
             return ''
         key, t = self._od_shown
         if t in _SHAPE_FOLDERS:
-            return _shape_label(self._od_layer_shape(key, t))
+            return self._od_shape_label(key, t)
         return dict((k, label) for k, label in _FCDS_TYPES).get(t, '')
+
+    def _od_format(self, key, folder):
+        """取得済みのフォルダ folder（_ZIP_LAYERS のキー）の樹種の列の形式。わからなければ None。"""
+        if folder not in _ZIP_LAYERS:
+            return None
+        rec = self._od_load_index().get(key) if key else None
+        fmt = ((rec or {}).get('formats') or {}).get(_ZIP_LAYERS[folder][3])
+        if fmt is None:
+            # まだ変換していないフォルダは、ZIP の中を見たときに列の名前から決めた形式
+            fmt = (self._od_shapes_of(key)[0].get(folder) or {}).get('format')
+        return fmt
+
+    def _od_no_mesh(self, key):
+        """解析範囲 key のデータにメッシュが無いか（ZIP の中のフォルダの形をすべて見て、格子のデータが無い）。
+        小班集計・樹種ポリゴンの統計は、メッシュの無いデータ（小山町 R1 など）で、メッシュ＋計画図の
+        代わりに出すもの。メッシュのあるデータでは、メッシュで同じことがわかるので出さない。"""
+        shapes, complete = self._od_shapes_of(key)
+        if not complete:
+            return False
+        known = [shapes[f] for f in _SHAPE_FOLDERS if shapes.get(f)]
+        return bool(known) and all(i.get('shape') != 'grid' for i in known)
+
+    def _od_shape_label(self, key, folder, info=None):
+        """フォルダ folder のデータの表示名。メッシュの無いデータ（小山町 R1 など）のポリゴンは、
+        県が小班ごとに集計したものを「小班集計」、それ以外を「樹種ポリゴン」とする。
+        メッシュのあるデータでは、メッシュ（20m×20m）／ポリゴン。"""
+        info = info or self._od_layer_shape(key, folder)
+        if (info and info.get('shape') == 'grid') or not self._od_no_mesh(key):
+            return _shape_label(info)
+        return '小班集計' if _is_stand_summary(self._od_format(key, folder)) else '樹種ポリゴン'
+
+    def _od_is_stand_summary(self):
+        """表示中のデータが、メッシュの無いデータの、県が小班ごとに集計したポリゴン（小班集計）か。"""
+        if not self._od_shown:
+            return False
+        key, t = self._od_shown
+        if t not in _SHAPE_FOLDERS or not self._od_no_mesh(key):
+            return False
+        info = self._od_layer_shape(key, t)
+        return not (info and info.get('shape') == 'grid') and _is_stand_summary(self._od_format(key, t))
 
     def _od_stats_done(self, key, lname, stats):
         getattr(self, '_od_stats_running', set()).discard((key, lname))
@@ -2165,7 +2813,7 @@ class OpendataMixin:
                 and getattr(self, '_od_table_mode', None) != 'plan_stats'
                 and _ZIP_LAYERS.get(self._od_shown[1], (None,) * 4)[3] == lname):
             self._od_show_data_stats()
-            self._od_set_status('計画図レイヤーで小班を選択すると、その小班の範囲の統計を出します')
+            self._od_set_status(self._od_range_hint())
 
     def _od_stats_failed(self, key, lname, message):
         getattr(self, '_od_stats_running', set()).discard((key, lname))
@@ -2182,9 +2830,33 @@ class OpendataMixin:
         title = f'計画図との重なり（{src}）' if src else '計画図との重なり'
         out += self._od_plan_overlap_html(title, plan, has_plan,
                                           '求めています…' if stats is None else missing)
-        out.append('<p style="color:gray;margin-top:8px;">計画図レイヤーで小班を選ぶと、その範囲の統計を出します。'
+        if self._od_is_stand_summary():
+            out.append('<p style="color:gray;margin-top:8px;">県が小班ごとに集計した値（第1〜第3の樹種・林相）を'
+                       '足し合わせています。</p>')
+        out.append(f'<p style="color:gray;margin-top:8px;">{html.escape(self._od_range_hint())}。'
                    '地図で地物を選ぶと、その地物を表に出します。</p>')
+        out += self._od_points_judgement_html(spec, stats)
         return ''.join(out)
+
+    def _od_points_judgement_html(self, spec, stats=None):
+        """単木ポイントが立木1本ごとのデータでないと判断したときの注意（統計の最後に赤字で出す）。
+        判断はデータ全体の統計と一緒に求めた、同じ位置の重なりの数による。"""
+        if spec != '単木ポイント':
+            return []
+        if stats is None or 'overlap' not in stats:
+            key = self._od_shown[0] if self._od_shown else None
+            rec = self._od_load_index().get(key) if key else None
+            stats = ((rec or {}).get('stats') or {}).get(_ZIP_LAYERS['points'][3])
+        ov = (stats or {}).get('overlap')
+        n = (stats or {}).get('count') or 0
+        if not ov or not n or ov.get('points', 0) < n * _StatsWorker._OVERLAP_RATIO:
+            return []
+        text = (f"解析判断結果（このプラグインによる判断）：この単木ポイントは、立木1本ごとのデータではないと判断しました。"
+                f"同じ位置に樹種の違う点が重なっているところが {ov['places']:,} か所あります"
+                f"（全 {n:,} 点のうち {ov['points']:,} 点、{ov['points'] / n:.0%}）。"
+                f"1本の木を樹種ごとに計算した点が入っており、小班集計などを求めるための計算用のデータと見られます。"
+                f"点の数・材積の合計は、実際の立木より多くなります。県の説明で確かめたものではありません。")
+        return [f'<p style="color:#c00000;margin-top:8px;">{html.escape(text)}</p>']
 
     def _od_stats_rows(self, lname, stats, pending, show_area=True, per_ha=None):
         """統計の表の行（件数・面積・材積・本数・平均・樹種）。stats が None なら pending の文を出す。
@@ -2229,7 +2901,8 @@ class OpendataMixin:
                 out.append(row('立木本数', f'{trees:,.0f} 本'))
                 for label, d in denoms:
                     out.append(row(f'立木密度（{label}）', f'{trees / d:,.0f} 本/ha'))
-            cell = f'材積のある{unit}の平均'
+            # 小班ごとの集計は、第1〜第3樹種・林相の平均を立木本数で重み付けして平均している
+            cell = '立木本数による加重平均' if stats.get('avg_weighted') else f'材積のある{unit}の平均'
             labels = {'平均樹高': ('平均樹高', 'm', cell), '平均直径': ('平均直径', 'cm', cell),
                       '樹高': ('樹高', 'm', '平均'), '胸高直径': ('胸高直径', 'cm', '平均')}
             for col, val in avgs.items():
@@ -2239,7 +2912,8 @@ class OpendataMixin:
             species = stats.get('species') or []
             if species and n:
                 text = '、'.join(f'{name} {cnt:,}（{cnt / n:.0%}）' for name, cnt in species)
-                out.append(row(f'樹種（{unit}数）', text))
+                # 小班ごとの集計は、小班の第1の樹種・林相で数える
+                out.append(row('第1の樹種（小班数）' if unit == '小班' else f'樹種（{unit}数）', text))
         return out
 
     # ------------------------------------------------------------------
@@ -2247,7 +2921,7 @@ class OpendataMixin:
     # ------------------------------------------------------------------
 
     def _od_plan_selected_count(self):
-        plan = self._connected_layer
+        plan = self._od_range_layer()
         try:
             return plan.selectedFeatureCount() if plan is not None and not sip.isdeleted(plan) else 0
         except RuntimeError:
@@ -2258,13 +2932,11 @@ class OpendataMixin:
         データの範囲（統計と一緒に求めた形、無ければレイヤーの範囲）から先に小班を絞るので、
         計画図の全件を選んでいても、読むのは範囲の中の小班だけになる。"""
         from qgis.core import QgsCoordinateTransform
-        plan = self._connected_layer
+        plan = self._od_range_layer()  # 計画図レイヤー、または集計範囲に選んだレイヤー
         selected = set(plan.selectedFeatureIds())
-        fp = None
-        for st in (rec.get('stats') or {}).values():
-            if st.get('footprint'):
-                fp = QgsGeometry.fromWkt(st['footprint'])  # 表示中のレイヤーと同じ座標系
-                break
+        key, t = self._od_shown
+        wkt, _src = self._od_record_footprint(key, rec, _ZIP_LAYERS.get(t, (None,) * 4)[3])
+        fp = QgsGeometry.fromWkt(wkt) if wkt else None  # 表示中のレイヤーと同じ座標系
         to_plan = to_layer = None
         if plan.crs() != layer.crs():
             to_plan = QgsCoordinateTransform(layer.crs(), plan.crs(), QgsProject.instance())
@@ -2333,7 +3005,8 @@ class OpendataMixin:
         worker = _PlanStatsWorker(
             gen, os.path.join(shared, rec['gpkg']), lname, [bytes(g.asWkb()) for g in geoms],
             (box.xMinimum(), box.yMinimum(), box.xMaximum(), box.yMaximum()),
-            bytes(fp.asWkb()) if fp is not None else None, spec, cell_ha)
+            bytes(fp.asWkb()) if fp is not None else None, spec, cell_ha,
+            inner_points=self._od_is_stand_summary())
         # 終わるまで参照を持っておく（実行中の QThread が捨てられると QGIS ごと落ちる）
         _OD_ORPHANED_WORKERS.add(worker)
         worker.finished.connect(lambda w=worker: _OD_ORPHANED_WORKERS.discard(w))
@@ -2346,6 +3019,208 @@ class OpendataMixin:
         self._od_progress_timer.start()
         worker.start()
 
+    def _od_show_species_plan_stats(self, layer):
+        """計画図で選んだ小班の範囲の、林相（樹種ポリゴン）ごとの面積と、同じ GPKG の単木ポイントの
+        本数・材積などを、メッシュの選択中の範囲の統計と同じ形で表の場所に出す（集計は別スレッド）。"""
+        self._od_table_mode = 'plan_stats'
+        key, t = self._od_shown
+        shared = self._od_shared_dir()
+        rec = self._od_load_index().get(key) if shared else None
+        self.stack_od.setCurrentIndex(1)
+        if not rec or not rec.get('gpkg'):
+            self.txt_od_rinso.setHtml('')
+            return
+        try:
+            geoms, whole, _fp = self._od_plan_mask_geoms(layer, rec)
+        except RuntimeError:
+            return  # 計画図レイヤーが削除済み
+        gen = self._od_plan_gen
+        point_lname = _ZIP_LAYERS['points'][3]
+        has_points = point_lname in rec.get('layers', [])
+        self._od_plan_ctx = (gen, 'species', whole, bool(geoms))
+        self.txt_od_rinso.setHtml(self._od_species_plan_html(None, has_points))
+        if not geoms:
+            self._od_set_status('選択中の範囲は、このデータの範囲にかかりません')
+            return
+        self._od_set_status('選択中の範囲の統計を求めています…')
+        box = self._od_union_bbox(geoms)
+        self._od_start_species_worker(_SpeciesPlanWorker(
+            gen, os.path.join(shared, rec['gpkg']), _ZIP_LAYERS[t][3], point_lname if has_points else None,
+            [bytes(g.asWkb()) for g in geoms],
+            (box.xMinimum(), box.yMinimum(), box.xMaximum(), box.yMaximum()), self._od_points_match(rec)))
+
+    @staticmethod
+    def _od_points_match(rec):
+        """単木ポイントの重なりを数えてあれば、その判断（点の樹種と林相が合うものだけを数えるか）。
+        無ければ None（集計のときに数える）。"""
+        stats = rec.get('stats') or {}
+        pst = stats.get(_ZIP_LAYERS['points'][3])
+        if pst and pst.get('v') == _StatsWorker._VERSION and pst.get('overlap') is not None:
+            n = pst.get('count') or 0
+            return bool(n and pst['overlap'].get('points', 0) >= n * _StatsWorker._OVERLAP_RATIO)
+        # 樹種ポリゴン全体の統計を出したときに決めた判断（無いと、小班を選ぶたびに単木ポイント全体の
+        # 重なりを数え直すことになり、数百万点では選ぶたびに数秒かかる）
+        sst = stats.get(_ZIP_LAYERS['species'][3])
+        if sst and sst.get('v') == _StatsWorker._VERSION and sst.get('has_points'):
+            match = ((sst.get('species') or {}).get('points') or {}).get('match')
+            if match is not None:
+                return bool(match)
+        return None
+
+    def _od_show_species_data_stats(self):
+        """樹種ポリゴン（メッシュの無いデータで、メッシュの代わりのもの）全体の統計を、メッシュと同じく
+        何も選んでいないときに表の場所に出す。林相ごとの面積と、同じ GPKG の単木ポイントの本数・材積など。
+        初回だけ別スレッドで求め、取得済みの記録に残して次からは読むだけにする
+        （単木ポイントをあとから取得したときは求め直す）。"""
+        key, t = self._od_shown
+        shared = self._od_shared_dir()
+        rec = self._od_load_index().get(key) if shared else None
+        self.stack_od.setCurrentIndex(1)
+        if not rec or not rec.get('gpkg'):
+            self.txt_od_rinso.setHtml('')
+            return
+        lname = _ZIP_LAYERS[t][3]
+        point_lname = _ZIP_LAYERS['points'][3]
+        has_points = point_lname in rec.get('layers', [])
+        gen = self._od_plan_gen
+        self._od_plan_ctx = (gen, 'species_data', True, True)
+        st = (rec.get('stats') or {}).get(lname)
+        if (st and st.get('v') == _StatsWorker._VERSION and st.get('species') is not None
+                and st.get('has_points') == has_points):
+            self.txt_od_rinso.setHtml(self._od_species_data_html(st['species'], has_points))
+            self._od_set_status(self._od_range_hint())
+            return
+        self.txt_od_rinso.setHtml(self._od_species_data_html(None, has_points))
+        self._od_set_status(f'{self._od_shown_label()}の全体の統計を求めています…')
+        self._od_start_species_worker(_SpeciesPlanWorker(
+            gen, os.path.join(shared, rec['gpkg']), lname, point_lname if has_points else None,
+            None, None, self._od_points_match(rec)))
+
+    def _od_start_species_worker(self, worker):
+        # 終わるまで参照を持っておく（実行中の QThread が捨てられると QGIS ごと落ちる）
+        _OD_ORPHANED_WORKERS.add(worker)
+        worker.finished.connect(lambda w=worker: _OD_ORPHANED_WORKERS.discard(w))
+        worker.finished_ok.connect(self._od_plan_stats_done)
+        worker.failed.connect(self._od_plan_stats_failed)
+        worker.progress.connect(self._od_plan_stats_progress)
+        self._od_plan_worker = worker
+        self.bar_od_progress.setValue(0)
+        self.bar_od_progress.setFormat('%p%')
+        self._od_progress_timer.start()
+        worker.start()
+
+    def _od_species_data_html(self, stats, has_points):
+        """樹種ポリゴン全体の統計（メッシュのデータ全体の統計にあたるもの）。"""
+        row = self._od_info_row
+        out = ['<table style="border-collapse:collapse;width:100%;">',
+               self._info_title_row(html.escape(f'データ全体の統計（{self._od_shown_label()}）'))]
+        if stats is None:
+            out.append(row('林相のある面積', '求めています…（初回だけ時間がかかります）'))
+        else:
+            out.append(row('林相のある面積', f"約 {stats.get('covered_ha') or 0:,.1f} ha"))
+            out += self._od_species_rows(stats, has_points)
+        out.append('</table>')
+        key = self._od_shown[0] if self._od_shown else None
+        shared = self._od_shared_dir()
+        rec = self._od_load_index().get(key) if key and shared else None
+        if stats is not None and rec:
+            plan, has_plan, src, missing = self._od_number_overlap(key, rec, shared)
+            title = f'計画図との重なり（{src}）' if src else '計画図との重なり'
+            out += self._od_plan_overlap_html(title, plan, has_plan, missing)
+        else:
+            out += self._od_plan_overlap_html('計画図との重なり', None, False, '求めています…')
+        if stats is not None:
+            note = (f'林相の面積は、樹種ポリゴンを約 {stats.get("res", 0):.1f}m の細かさの画像に焼き付けて'
+                    '数えたおおよその値です。')
+            note += self._od_species_points_note(stats, has_points)
+            out.append(f'<p style="color:gray;margin-top:8px;">{html.escape(note)}</p>')
+        out.append(f'<p style="color:gray;margin-top:8px;">{html.escape(self._od_range_hint())}。'
+                   '地図で地物を選ぶと、その地物を表に出します。</p>')
+        return ''.join(out)
+
+    @staticmethod
+    def _od_species_points_note(stats, has_points):
+        """樹種ポリゴンの統計の、単木ポイントの数え方の注意。"""
+        pts = (stats or {}).get('points') or {}
+        note = ''
+        if pts.get('match'):
+            note += (f'単木ポイントは立木1本ごとのデータではないと判断したため（解析判断結果）、'
+                     f'点の樹種と林相が合うものだけを数えています（合わない {pts.get("dropped", 0):,} 点は除外）。')
+        if not has_points:
+            note += '同じ番号の単木ポイントを取得すると、本数・材積も出します。'
+        return note
+
+    def _od_species_plan_html(self, stats, has_points):
+        """樹種ポリゴン＋計画図の統計。メッシュの選択中の範囲の統計と同じ行に、林相ごとの面積を足す。
+        has_points：同じ GPKG に単木ポイントがあるか（あれば本数・材積・樹高・直径を出す）。"""
+        _gen, _kind, whole, n_in = self._od_plan_ctx
+        row = self._od_info_row
+        scope = f'{self._od_range_word()}の全体' if whole else '選択中の範囲'
+        out = ['<table style="border-collapse:collapse;width:100%;">',
+               self._info_title_row(html.escape(f'{scope}の統計（{self._od_shown_label()}）'))]
+        if not n_in:
+            out.append(row('このデータにかかる部分', 'ありません'))
+        elif stats is None:
+            out.append(row('このデータにかかる部分', '求めています…'))
+        else:
+            # このデータにかかる部分＝選んだ範囲のうち林相（樹種ポリゴン）のある部分。haあたりの分母もこれにする
+            area = stats.get('covered_ha') or 0
+            out.append(row('このデータにかかる部分', f'約 {area:,.1f} ha'))
+            rest = (stats.get('area_ha') or 0) - area
+            if rest >= 0.01:
+                out.append(row('選んだ範囲のうち林相の無い部分', f'約 {rest:,.2f} ha'))
+            out += self._od_species_rows(stats, has_points)
+        out.append('</table>')
+        if n_in and stats is not None:  # 求めているあいだは、細かさがまだ決まっていないので出さない
+            unit = '小班' if self._od_custom_range_layer() is None else '地物'
+            note = (f'林相の面積は、選んだ{unit}と樹種ポリゴンを約 '
+                    f'{(stats or {}).get("res", 0):.1f}m の細かさの画像に重ねて数えたおおよその値です。'
+                    f'単木ポイントは、点の位置が選んだ{unit}の中にあるものを数えています。')
+            note += self._od_species_points_note(stats, has_points)
+            out.append(f'<p style="color:gray;margin-top:8px;">{html.escape(note)}</p>')
+        out.append('<p style="color:gray;margin-top:8px;">地図で地物を選ぶと、その地物を表に出します。</p>')
+        return ''.join(out)
+
+    def _od_species_rows(self, stats, has_points):
+        """樹種ポリゴンの統計の行（単木ポイントの本数・材積・樹高・直径・樹種、林相ごとの面積と ha 材積）。
+        haあたりの分母は、林相（樹種ポリゴン）のある面積。"""
+        row = self._od_info_row
+        area = stats.get('covered_ha') or 0
+        out = []
+        pts = stats.get('points')
+        if pts and pts.get('by'):
+            by = pts['by']
+            n = sum(b[0] for b in by.values())
+            vol = sum(b[1] for b in by.values())
+            hs, hn = sum(b[2] for b in by.values()), sum(b[3] for b in by.values())
+            ds, dn = sum(b[4] for b in by.values()), sum(b[5] for b in by.values())
+            out.append(row('本数（単木ポイント）', f'{n:,} 本'))
+            out.append(row('材積合計', f'{vol:,.0f} m³'))
+            if area:
+                out.append(row('ha材積（範囲の面積あたり）', f'{vol / area:,.0f} m³/ha'))
+                out.append(row('立木密度（範囲の面積あたり）', f'{n / area:,.0f} 本/ha'))
+            if hn:
+                out.append(row('樹高', f'{hs / hn:.1f} m（平均）'))
+            if dn:
+                out.append(row('胸高直径', f'{ds / dn:.1f} cm（平均）'))
+            if n:
+                ranked = sorted(by.items(), key=lambda x: -x[1][0])
+                text = '、'.join(f'{name} {b[0]:,}（{b[0] / n:.0%}）' for name, b in ranked)
+                out.append(row('樹種（本数）', text))
+        elif has_points:
+            out.append(row('本数（単木ポイント）', '0 本'))
+        # 林相ごとの面積（スギ・ヒノキ以外の広葉樹林・竹林なども、樹種ポリゴンから出す）
+        rinso = stats.get('rinso') or []
+        if rinso and area:
+            text = '、'.join(f'{name} {ha:,.2f} ha（{ha / area:.0%}）' for name, ha in rinso)
+            out.append(row('林相（面積）', text))
+            by = (pts or {}).get('by') or {}
+            for name, ha in rinso:
+                b = by.get(name)
+                if b and ha > 0:
+                    out.append(row(f'ha材積（{name}の林相の面積あたり）', f'{b[1] / ha:,.0f} m³/ha'))
+        return out
+
     def _od_plan_stats_progress(self, gen, pct, text):
         ctx = getattr(self, '_od_plan_ctx', None)
         if (getattr(self, '_od_shutting_down', False) or ctx is None or ctx[0] != gen
@@ -2353,7 +3228,8 @@ class OpendataMixin:
             return
         self.bar_od_progress.setValue(pct)
         self.bar_od_progress.setToolTip(text)
-        what = '選択中の範囲の統計を求めています' if ctx[1] else '選択中の小班の中にある地物を探しています'
+        what = ('データ全体の統計を求めています' if ctx[1] == 'species_data'
+                else '選択中の範囲の統計を求めています' if ctx[1] else '選択中の小班の中にある地物を探しています')
         self._od_set_status(f'{what}…（{text}）')
 
     def _od_hide_progress(self):
@@ -2391,8 +3267,30 @@ class OpendataMixin:
             if layer is not None:
                 self._od_build_table(layer, stats['fids'], 'plan')
             return
-        self.txt_od_rinso.setHtml(self._od_plan_stats_html(stats))
-        self._od_set_status('計画図の全体の統計' if ctx[2] else '選択中の範囲の統計')
+        if ctx[1] == 'species_data':
+            # 樹種ポリゴン全体の統計：取得済みの記録に残す（計画図との重なりの範囲の形もここから使う）
+            key, t = self._od_shown
+            idx = self._od_load_index()
+            rec = idx.get(key) or {}
+            has_points = _ZIP_LAYERS['points'][3] in rec.get('layers', [])
+            fp = stats.pop('footprint', None)
+            fp_src = stats.pop('footprint_src', None)
+            if key in idx:
+                entry = {'v': _StatsWorker._VERSION, 'species': stats, 'has_points': has_points}
+                if fp:
+                    entry.update(footprint=fp, footprint_src=fp_src)
+                idx[key].setdefault('stats', {})[_ZIP_LAYERS[t][3]] = entry
+                self._od_save_index(idx)
+            self.txt_od_rinso.setHtml(self._od_species_data_html(stats, has_points))
+            self._od_set_status(self._od_range_hint())
+            return
+        if ctx[1] == 'species':
+            rec = self._od_load_index().get(self._od_shown[0]) if self._od_shown else None
+            has_points = _ZIP_LAYERS['points'][3] in (rec or {}).get('layers', [])
+            self.txt_od_rinso.setHtml(self._od_species_plan_html(stats, has_points))
+        else:
+            self.txt_od_rinso.setHtml(self._od_plan_stats_html(stats))
+        self._od_set_status(f'{self._od_range_word()}の全体の統計' if ctx[2] else '選択中の範囲の統計')
 
     def _od_plan_stats_failed(self, gen, message):
         ctx = getattr(self, '_od_plan_ctx', None)
@@ -2400,12 +3298,13 @@ class OpendataMixin:
             return
         self._od_plan_worker = None
         self._od_hide_progress()
-        self._od_set_status(f'選択中の範囲の統計を求められませんでした：{message}', warn=True)
+        what = 'データ全体の統計' if ctx[1] == 'species_data' else '選択中の範囲の統計'
+        self._od_set_status(f'{what}を求められませんでした：{message}', warn=True)
 
     def _od_plan_stats_html(self, stats):
         _gen, lname, whole, n_in = self._od_plan_ctx  # lname：集計の決まり（'メッシュ'／'単木ポイント'／None）
         row = self._od_info_row
-        scope = '計画図の全体' if whole else '選択中の範囲'
+        scope = f'{self._od_range_word()}の全体' if whole else '選択中の範囲'
         out = ['<table style="border-collapse:collapse;width:100%;">',
                self._info_title_row(html.escape(f'{scope}の統計（{self._od_shown_label()}）'))]
         # 小班の数は出さない（同じ場所に枝番・整理番号違いの小班が重なっていることがあり、
@@ -2420,13 +3319,24 @@ class OpendataMixin:
             out += self._od_stats_rows(lname, stats, '求めています…', show_area=False,
                                        per_ha=(stats or {}).get('area_ha'))
         out.append('</table>')
-        if n_in:
+        if n_in and self._od_is_stand_summary():
+            note = ('小班集計の面の内側の点が、選んだ小班の中にあるものを、小班ごとまるごと集計しています'
+                    '（1つの小班が複数の面に分かれているものは、それぞれの面で振り分け）。')
+            if stats is not None and stats.get('approx'):
+                note += f'点の位置は約 {stats.get("res", 0):.1f}m の細かさで見たおおよそのものです。'
+            out.append(f'<p style="color:gray;margin-top:8px;">{html.escape(note)}</p>')
+            caution = ('小班集計の形は、計測したときの森林計画図の小班です。その後に計画図の小班が変わったところ'
+                       '（小班が無くなった・番号や形が変わった）では、選んだ小班と小班集計がずれることがあります。')
+            out.append(f'<p style="color:#c00000;margin-top:4px;">{html.escape(caution)}</p>')
+        elif n_in:
             what = 'セル' if lname == 'メッシュ' else '地物'
-            note = (f'{what}の中心が小班の中にあるものを集計しています（境界の{what}は中心の位置で振り分け）。')
+            unit = '小班' if self._od_custom_range_layer() is None else '選んだ地物'
+            note = (f'{what}の中心が{unit}の中にあるものを集計しています（境界の{what}は中心の位置で振り分け）。')
             if stats is not None and stats.get('approx'):
                 note += f'中心の位置は約 {stats.get("res", 0):.1f}m の細かさで見たおおよそのものです。'
             out.append(f'<p style="color:gray;margin-top:8px;">{html.escape(note)}</p>')
         out.append('<p style="color:gray;margin-top:8px;">地図で地物を選ぶと、その地物を表に出します。</p>')
+        out += self._od_points_judgement_html(lname)
         return ''.join(out)
 
     # ------------------------------------------------------------------
@@ -2466,8 +3376,11 @@ class OpendataMixin:
         self._od_drop_attr()
         self._od_layer = layer
         if layer is None:
+            self._od_update_range_enabled()
             return
         self._od_layer_is_grid = self._od_is_grid_layer()
+        self._od_layer_is_species = self._od_is_species_polygon()
+        self._od_update_range_enabled()
         layer.willBeDeleted.connect(lambda: self._od_set_attr_layer(None))
         # 地図での選択が変わったら表を出し直す（表の行選択とは連動させない）
         layer.selectionChanged.connect(self._od_on_layer_selection)
@@ -2475,14 +3388,161 @@ class OpendataMixin:
 
     def _od_is_grid_layer(self):
         """計画図の選択で絞るレイヤーか。統計を出すデータ（メッシュ・単木ポイント）は絞り、
-        それ以外（ポリゴン）は全件を表に出す。メッシュかどうかは統計と同じ判定（データの形）で決める。"""
+        それ以外（ポリゴン）は全件を表に出す。メッシュかどうかは統計と同じ判定（データの形）で決める。
+        小班集計も、メッシュと同じく計画図で選んだ小班で絞って統計を出す。"""
         spec, _cell_ha = self._od_stats_spec()
         return spec is not None
+
+    def _od_is_species_polygon(self):
+        """表示中のデータが、メッシュの無いデータの、樹種の列のあるポリゴン（小班集計でない＝樹種ポリゴン）か。
+        計画図で小班を選ぶと、その範囲の林相ごとの面積（と単木ポイントの本数・材積）を出す。
+        メッシュのあるデータでは、メッシュ＋計画図で同じことがわかるので出さない（表だけ）。"""
+        if not self._od_shown:
+            return False
+        key, t = self._od_shown
+        if t not in _SHAPE_FOLDERS or not self._od_no_mesh(key) or self._od_is_stand_summary():
+            return False
+        info = self._od_layer_shape(key, t)
+        return not (info and info.get('shape') == 'grid') and bool(self._od_format(key, t))
+
+    def _od_follows_plan(self):
+        """計画図の小班の選択に応じて、表の場所を出し直すレイヤーか（メッシュ・単木ポイント・小班集計・樹種ポリゴン）。"""
+        return getattr(self, '_od_layer_is_grid', True) or getattr(self, '_od_layer_is_species', False)
+
+    # ------------------------------------------------------------------
+    # 集計範囲（選択中の範囲の統計に使うレイヤー）
+    # ------------------------------------------------------------------
+
+    _OD_RANGE_TIP = ('選択中の範囲の統計に使うレイヤー。既定は計画図レイヤー。\n'
+                     '測量の区域など、独自作成のポリゴンレイヤーで集計し統計を表示する。\n'
+                     'gpkg・shp のレイヤーが選択できる。')
+
+    def _od_fill_range(self):
+        """「集計範囲」の選択肢を作り直す。先頭は計画図レイヤー、その下に計画図でない（KEY1 の列の無い）
+        gpkg・shp のポリゴンレイヤーを、レイヤーパネルの並びで出す。前に選んでいたものは保つ。"""
+        from qgis.core import Qgis
+        combo = getattr(self, 'combo_od_range', None)
+        if combo is None or sip.isdeleted(combo):
+            return
+        prev = combo.currentData() or ''
+        items = [('計画図レイヤー', '')]
+        for layer in self._iter_selectable_layers():
+            if not isinstance(layer, QgsVectorLayer) or not layer.isValid():
+                continue
+            if layer.geometryType() != Qgis.GeometryType.Polygon:
+                continue
+            src = layer.source().lower()
+            if ('.gpkg' not in src and '.shp' not in src) or layer.fields().indexOf('KEY1') >= 0:
+                continue
+            if layer.name().startswith('fcloud_') or 'fcapital_data_shizuoka' in src:
+                continue  # このプラグインが表示したレイヤー
+            items.append((layer.name(), layer.id()))
+        combo.blockSignals(True)
+        combo.clear()
+        for text, data in items:
+            combo.addItem(text, data)
+        i = combo.findData(prev)
+        combo.setCurrentIndex(i if i >= 0 else 0)
+        combo.blockSignals(False)
+        cur = combo.currentData() or ''
+        if cur != prev or (cur and getattr(self, '_od_range_watched', None) is None):
+            # 前に選んでいたレイヤーが無くなった・パネルを閉じて選択の合図が外れている
+            self._od_on_range_changed()
+
+    def _od_range_applies(self):
+        """集計範囲が使えるか。集計範囲は、選択中の範囲の統計で小班を選ぶ代わりに、別のレイヤーの地物で
+        範囲を選ぶもの。表示中のデータが、選んだ範囲の形で集計する統計（メッシュ・単木ポイント・樹種ポリゴン）を
+        出すときだけ使える。小班ごとの集計（小班集計）、統計を出さないデータ（ポリゴン・林相識別図）、
+        何も表示していないときは使えない。"""
+        if self._od_shown_layer() is None or self._od_is_stand_summary():
+            return False
+        return self._od_is_grid_layer() or self._od_is_species_polygon()
+
+    def _od_custom_range_layer(self):
+        """集計範囲に選んでいる、計画図でないレイヤー。計画図レイヤーを選んでいるとき・集計範囲が使えないときは None。"""
+        combo = getattr(self, 'combo_od_range', None)
+        if combo is None or sip.isdeleted(combo) or not self._od_range_applies():
+            return None
+        lid = combo.currentData()
+        layer = QgsProject.instance().mapLayer(lid) if lid else None
+        try:
+            return layer if layer is not None and layer.isValid() else None
+        except RuntimeError:
+            return None  # 削除済み
+
+    def _od_range_layer(self):
+        """選択中の範囲の統計に使うレイヤー（集計範囲に選んだレイヤー、無ければ計画図レイヤー）。"""
+        return self._od_custom_range_layer() or self._connected_layer
+
+    def _od_range_word(self):
+        """範囲のレイヤーの呼び方（画面の文に使う）。"""
+        return '集計範囲' if self._od_custom_range_layer() is not None else '計画図'
+
+    def _od_range_hint(self):
+        """範囲の選び方の案内。"""
+        custom = self._od_custom_range_layer()
+        if custom is not None:
+            return f'集計範囲のレイヤー（{custom.name()}）で地物を選ぶと、その範囲の統計を出します'
+        return '計画図レイヤーで小班を選択すると、その小班の範囲の統計を出します'
+
+    def _od_on_range_changed(self):
+        """集計範囲のレイヤーを切り替えた。選択の合図をつなぎ替え、表の場所を出し直す。"""
+        old = getattr(self, '_od_range_watched', None)
+        if old is not None:
+            try:
+                if not sip.isdeleted(old):
+                    old.selectionChanged.disconnect(self._od_on_range_selection)
+            except (TypeError, RuntimeError):
+                pass  # 未接続・削除済みは想定内
+        self._od_range_watched = None
+        combo = getattr(self, 'combo_od_range', None)
+        lid = combo.currentData() if combo is not None and not sip.isdeleted(combo) else None
+        layer = QgsProject.instance().mapLayer(lid) if lid else None
+        if layer is not None:
+            layer.selectionChanged.connect(self._od_on_range_selection)
+            self._od_range_watched = layer
+        self._od_apply_range_selection_color()
+        if self.cloud_tab.currentIndex() == _TAB_INDEX and self._od_shown_layer() is not None:
+            self._od_refresh_table()
+            self._od_render_left()
+
+    def _od_on_range_selection(self, *_args):
+        """集計範囲に選んだレイヤーの選択が変わった（計画図の小班の選択と同じに扱う）。"""
+        if self._od_custom_range_layer() is not None:
+            self._od_on_plan_selection(from_range=True)
+
+    def _od_update_range_enabled(self):
+        """集計範囲が使えないとき（_od_range_applies）は、選べなくする。"""
+        combo = getattr(self, 'combo_od_range', None)
+        if combo is None or sip.isdeleted(combo):
+            return
+        combo.setEnabled(self._od_range_applies())
+        self._od_apply_range_selection_color()
+
+    def _od_apply_range_selection_color(self):
+        """集計範囲に選んだレイヤーの選択の色を、計画図レイヤーと同じ色にする（パネルを開いているあいだだけ）。
+        前に変えたレイヤー（選び直した・計画図レイヤーに戻した・小班集計の表示中）は元に戻す。"""
+        custom = self._od_custom_range_layer()
+        prev = getattr(self, '_od_range_color_id', None)
+        if prev and (custom is None or custom.id() != prev):
+            self._undo_selection_color(prev)
+            self._od_range_color_id = None
+        if custom is not None and self.isVisible():
+            self._override_selection_color(custom, self._plugin_selection_color())
+            self._od_range_color_id = custom.id()
+
+    def _od_restore_range_selection_color(self):
+        """集計範囲のレイヤーの選択の色を元に戻す（パネルを隠す・閉じるとき）。"""
+        prev = getattr(self, '_od_range_color_id', None)
+        if prev:
+            self._undo_selection_color(prev)
+        self._od_range_color_id = None
 
     def _od_refresh_table(self):
         """選んだものを表の場所に出す。
         メッシュ・単木ポイント：地図から直接選んだ地物は表に、計画図で選んだ小班はその範囲の統計にする
         （後から選んだほうを出す）。どちらも無ければデータ全体の統計を出す。
+        樹種ポリゴン（メッシュの無いデータの、メッシュの代わり）：メッシュと同じ。
         ポリゴン：地図で選んだ地物を表に出す。何も選んでいなければ全件。"""
         layer = self._od_shown_layer()
         self._od_table_fid = None
@@ -2509,12 +3569,23 @@ class OpendataMixin:
                 # （全体の統計を出せないデータでは、表の場所は空になる）
                 self.txt_od_rinso.clear()
                 self.stack_od.setCurrentIndex(0)
-                self._od_set_status('計画図レイヤーで小班を選択すると、その小班の範囲の統計を出します')
+                self._od_set_status(self._od_range_hint())
                 self._od_show_data_stats()  # 何も選んでいないときは、データ全体の統計を出す
                 return
         else:
-            # ポリゴンは森林簿タブと同じく、地図で選んだ地物だけを表に出す。何も選んでいなければ全件
+            # ポリゴンは森林簿タブと同じく、地図で選んだ地物だけを表に出す。何も選んでいなければ全件。
+            # 樹種ポリゴンは、計画図で小班を選んでいれば（後から選んだほうが小班なら）その範囲の統計を出す
             direct = list(layer.selectedFeatureIds())
+            if (getattr(self, '_od_layer_is_species', False) and self._od_plan_selected_count()
+                    and not (direct and getattr(self, '_od_table_source', None) == 'direct')):
+                self._od_show_species_plan_stats(layer)
+                return
+            if getattr(self, '_od_layer_is_species', False) and not direct:
+                # 樹種ポリゴンはメッシュの代わりなので、何も選んでいなければメッシュと同じくデータ全体の統計を出す
+                self.txt_od_rinso.clear()
+                self._od_set_status(self._od_range_hint())
+                self._od_show_species_data_stats()
+                return
             fids = direct or None
             self._od_table_mode = 'direct' if direct else None
         self._od_build_table(layer, fids, self._od_table_mode)
@@ -2561,16 +3632,19 @@ class OpendataMixin:
         else:
             self._od_set_status(f'{layer.name()}（ポリゴンのため全件）：{layer.featureCount()} 件')
 
-    def _od_on_plan_selection(self):
-        """計画図レイヤーの選択が変わった（dock_widget から呼ばれる）。"""
+    def _od_on_plan_selection(self, from_range=False):
+        """計画図レイヤーの選択が変わった（dock_widget から呼ばれる）。
+        from_range=True：集計範囲に選んだレイヤーの選択が変わった（_od_on_range_selection から）。"""
         if getattr(self, '_od_clearing_plan_selection', False):
             return  # 地図で直接選んだときの小班の選択解除（表は呼び出し元で出し直す）
         if self.cloud_tab.currentIndex() != _TAB_INDEX or self._od_shown_layer() is None:
             return
-        if not getattr(self, '_od_layer_is_grid', True):
-            return  # ポリゴン（メッシュでないデータ）は計画図の選択で絞らない
+        if not self._od_follows_plan():
+            return  # 樹種の無いポリゴンは計画図の選択で絞らない
+        if not from_range and self._od_custom_range_layer() is not None:
+            return  # 集計範囲に別のレイヤーを選んでいるときは、計画図の選択では出し直さない
         layer = self._od_shown_layer()
-        plan = self._connected_layer
+        plan = self._od_range_layer()
         try:
             plan_selected = plan is not None and plan.selectedFeatureCount() > 0
         except RuntimeError:
@@ -2600,12 +3674,12 @@ class OpendataMixin:
         if layer is None or self.cloud_tab.currentIndex() != _TAB_INDEX:
             return
         self._od_table_fid = None  # 地図で選んだときは表で選んだ地物を解く
-        if getattr(self, '_od_layer_is_grid', True):
+        if self._od_follows_plan():
             if layer.selectedFeatureCount():
                 self._od_table_source = 'direct'
                 # 小班を選んだときにメッシュの選択を外すのと対に、地図で直接選んだら小班の選択を外す。
                 # 選択の解除で表が出し直されないよう、その間は計画図の選択の合図を受けない
-                plan = self._connected_layer
+                plan = self._od_range_layer()
                 try:
                     if plan is not None and plan.selectedFeatureCount():
                         self._od_clearing_plan_selection = True
@@ -2663,6 +3737,14 @@ class OpendataMixin:
         """表示中のデータのレイヤーを片付ける（パネルを閉じたとき・プラグイン終了時）。"""
         if not hasattr(self, '_od_attr'):
             return
+        old = getattr(self, '_od_range_watched', None)
+        if old is not None:
+            try:
+                if not sip.isdeleted(old):
+                    old.selectionChanged.disconnect(self._od_on_range_selection)
+            except (TypeError, RuntimeError):
+                pass  # 未接続・削除済みは想定内
+            self._od_range_watched = None
         self._od_set_attr_layer(None)
         root = QgsProject.instance().layerTreeRoot()
         groups = [g for g in root.findGroups(True) if _is_od_group(g.name())]

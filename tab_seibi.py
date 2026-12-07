@@ -62,26 +62,71 @@ _DEEP_ZOOMS = (13, 14, 15, 16)  # ズーム12のタイルに形が無いとき�
 _SEIBI_WORKERS = set()
 
 
-def _user_dir():
+def _profile_dir():
+    """以前の版の保存先（QGIS のユーザープロファイルのフォルダ）。プロジェクトのフォルダへ引き継いで消す。"""
     return os.path.join(QgsApplication.qgisSettingsDirPath(), 'fcloud_shizuoka', 'seibi')
 
 
+def _user_dir():
+    """整備事業のデータの保存先：{プロジェクトのフォルダ}/fcloud_shizuoka/seibi（ほかのタブと同じく
+    プロジェクトのフォルダ）。プロジェクトが保存されていなければ ''（保存しない。読み書きは OSError になる）。"""
+    home = QgsProject.instance().homePath()
+    return os.path.join(home, 'fcloud_shizuoka', 'seibi') if home else ''
+
+
+def _in_user_dir(*parts):
+    d = _user_dir()
+    return os.path.join(d, *parts) if d else ''
+
+
 def _user_index_path():
-    return os.path.join(_user_dir(), 'seibi_index.json')
+    return _in_user_dir('seibi_index.json')
 
 
 def _tile_cache_path(z, x, y):
-    return os.path.join(_user_dir(), 'tiles', f'{z}_{x}_{y}.pbf')
+    return _in_user_dir('tiles', f'{z}_{x}_{y}.pbf')
 
 
 def _point_cache_path():
     # タイルに無い番号の位置（1件取り出しで得たもの）の控え。タイルの控えと同じく、リストの更新で消す
-    return os.path.join(_user_dir(), 'tiles', 'record_points.json')
+    return _in_user_dir('tiles', 'record_points.json')
+
+
+def _move_missing(src, dst):
+    """src の中身のうち、dst に無いものを dst へ移す（フォルダは中まで見る）。"""
+    import shutil
+    os.makedirs(dst, exist_ok=True)
+    for name in os.listdir(src):
+        s, d = os.path.join(src, name), os.path.join(dst, name)
+        if os.path.isdir(s) and os.path.isdir(d):
+            _move_missing(s, d)
+        elif not os.path.exists(d):
+            shutil.move(s, d)
+
+
+def _migrate_profile_dir():
+    """以前の版がユーザープロファイルのフォルダに保存したデータを、いまのプロジェクトのフォルダへ引き継ぎ、
+    元のフォルダを消す。プロジェクトが保存されていないときは何もしない（次に保存したプロジェクトで引き継ぐ）。
+    プロジェクトのフォルダに同じものがあれば、そちらを残す。"""
+    import shutil
+    old, new = _profile_dir(), _user_dir()
+    if not new or not os.path.isdir(old):
+        return
+    try:
+        _move_missing(old, new)
+    except OSError as e:
+        print(f'[fcloud] 整備事業のデータをプロジェクトのフォルダへ引き継げません: {e}')
+        return  # 元のフォルダは消さない（次に開いたときに続きから引き継ぐ）
+    shutil.rmtree(old, ignore_errors=True)
+    try:
+        os.rmdir(os.path.dirname(old))  # 空になった fcloud_shizuoka フォルダも消す
+    except OSError:
+        pass  # ほかのものが入っていれば残す
 
 
 def _record_cache_path():
     # タイルに無い番号の完全な行。条件を変えるたび同じ1件を取り直さないための控え
-    return os.path.join(_user_dir(), 'tiles', 'record_rows.json')
+    return _in_user_dir('tiles', 'record_rows.json')
 
 
 # ── スレッド ──────────────────────────────────────────────────────────────
@@ -662,6 +707,17 @@ class SeibiMixin:
     # タブの表示
     # ------------------------------------------------------------------
 
+    def _seibi_on_home_changed(self, *_args):
+        """プロジェクトのフォルダが変わった（別のプロジェクトを開いた・名前を付けて保存した）：
+        保存先が変わるので、読み込んだリストと控えを読み直す。"""
+        if not hasattr(self, '_seibi_index'):
+            return  # 整備事業タブを作る前
+        self._seibi_index = None
+        self._seibi_tile_rows = {}
+        self._seibi_record_rows = None
+        if self.cloud_tab.currentIndex() == _TAB_INDEX:
+            self._seibi_on_tab_shown()
+
     def _seibi_on_tab_shown(self):
         idx = self._seibi_get_index()
         self._seibi_fill_year_options()
@@ -710,9 +766,10 @@ class SeibiMixin:
             return self._seibi_index
         if reload:
             self._seibi_record_rows = None
+        _migrate_profile_dir()
         best = None
         for path in (_BUNDLED_INDEX, _user_index_path()):
-            if not os.path.exists(path):
+            if not path or not os.path.exists(path):
                 continue
             try:
                 idx = si.SeibiIndex.load(path)
@@ -1623,7 +1680,7 @@ class SeibiMixin:
         QTimer.singleShot(5000, end)
 
     # ------------------------------------------------------------------
-    # タイルの保存（ユーザー設定のフォルダ）
+    # タイルの保存（プロジェクトのフォルダ）
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -1746,8 +1803,8 @@ class SeibiMixin:
             os.remove(_point_cache_path())
         except OSError:
             pass
-        folder = os.path.join(_user_dir(), 'tiles')
-        if not os.path.isdir(folder):
+        folder = _in_user_dir('tiles')
+        if not folder or not os.path.isdir(folder):
             return
         for name in os.listdir(folder):
             if name.endswith('.pbf'):
@@ -1856,6 +1913,8 @@ class SeibiMixin:
         self._seibi_update_stop(f'{len(self._seibi_add_rows):,}件を書き足しました（総件数 {total:,}件）。')
 
     def _seibi_save_index(self, idx):
+        if not _user_dir():
+            raise OSError('QGIS プロジェクトが保存されていないため、保存できません。先にプロジェクトを保存してください')
         os.makedirs(_user_dir(), exist_ok=True)
         idx.save(_user_index_path())
         self._seibi_get_index(reload=True)

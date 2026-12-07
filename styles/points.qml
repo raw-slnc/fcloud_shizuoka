@@ -202,14 +202,14 @@
           <Option type="Map">
             <Option name="angle" type="QString" value="0"/>
             <Option name="cap_style" type="QString" value="square"/>
-            <Option name="color" type="QString" value="250,250,175,255,rgb:0.9803922,0.9803922,0.6862745,1"/>
+            <Option name="color" type="QString" value="250,250,61,255,rgb:0.9803922,0.9803922,0.2394903,1"/>
             <Option name="horizontal_anchor_point" type="QString" value="1"/>
             <Option name="joinstyle" type="QString" value="bevel"/>
             <Option name="name" type="QString" value="circle"/>
             <Option name="offset" type="QString" value="0,0"/>
             <Option name="offset_map_unit_scale" type="QString" value="3x:0,0,0,0,0,0"/>
             <Option name="offset_unit" type="QString" value="Point"/>
-            <Option name="outline_color" type="QString" value="250,250,175,255,rgb:0.9803922,0.9803922,0.6862745,1"/>
+            <Option name="outline_color" type="QString" value="250,250,61,255,rgb:0.9803922,0.9803922,0.2394903,1"/>
             <Option name="outline_style" type="QString" value="solid"/>
             <Option name="outline_width" type="QString" value="0"/>
             <Option name="outline_width_map_unit_scale" type="QString" value="3x:0,0,0,0,0,0"/>

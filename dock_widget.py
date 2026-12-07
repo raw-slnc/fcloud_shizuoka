@@ -186,9 +186,9 @@ class FcloudWindow(HoanrinMixin, MoriMixin, KeikakuMixin, RinchiMixin, Shinrinbo
 
         # 全タブ共有の状態変数
         self._connected_layer        = None
-        self._sel_color_layer_id     = None  # 選択ハイライト色を変更中のレイヤーID
-        self._sel_color_orig         = None  # 変更前の選択色（復元用）
-        self._sel_mode_orig          = None  # 変更前のselectionRenderingMode（復元用）
+        self._sel_color_layer_id     = None  # 選択ハイライト色を変更中の計画図レイヤーID
+        # 選択の色を変えているレイヤー（計画図・集計範囲）ごとの、変更前の (選択色, selectionRenderingMode)
+        self._sel_overrides          = {}
         self._hoanrin_highlights     = highlights if highlights is not None else []
         self._selection_highlights   = []
         self._expanding_selection    = False  # 重なり地物の自動追加中フラグ（selectionChanged 再帰防止）
@@ -1031,6 +1031,7 @@ class FcloudWindow(HoanrinMixin, MoriMixin, KeikakuMixin, RinchiMixin, Shinrinbo
         QgsProject.instance().layersRemoved.connect(self._update_bg_cs3d_btn_state)
         QgsProject.instance().readProject.connect(self._on_project_read)
         QgsProject.instance().writeProject.connect(self._on_project_write)
+        QgsProject.instance().homePathChanged.connect(self._seibi_on_home_changed)
         # 注意: iface.currentLayerChanged にはあえて接続しない。
         # レイヤーパネルでのクリックにプラグインの接続先が追従すると、
         # 意図せず接続GPKGが切り替わってしまうため。
@@ -1162,13 +1163,34 @@ class FcloudWindow(HoanrinMixin, MoriMixin, KeikakuMixin, RinchiMixin, Shinrinbo
     # ------------------------------------------------------------------
 
     def _apply_selection_color(self, layer):
+        """計画図レイヤーの選択の色を、塗り35%にする（パネルを閉じる・接続先を変えると戻す）。"""
         # selectionProperties() は QGIS 3.30+ で追加されたAPI（本プラグインの
         # qgisMinimumVersion=3.14 環境では存在しない場合があるため未対応時はスキップ）
         if not hasattr(layer, 'selectionProperties'):
             return
+        self._sel_color_layer_id = layer.id()
+        self._override_selection_color(layer)
+
+    def _plugin_selection_color(self):
+        """このプラグインがそろえる選択の色（計画図レイヤーに付けている色。無ければプロジェクトの選択色の塗り35%）。
+        森林資源情報のレイヤー・集計範囲のレイヤーもこの色にする。"""
+        layer = QgsProject.instance().mapLayer(self._sel_color_layer_id) if self._sel_color_layer_id else None
+        if layer is not None and not sip.isdeleted(layer) and hasattr(layer, 'selectionProperties'):
+            color = layer.selectionProperties().selectionColor()
+            if color.isValid():
+                return QColor(color)
+        faded = QColor(QgsProject.instance().selectionColor())
+        faded.setAlphaF(0.35)
+        return faded
+
+    def _override_selection_color(self, layer, color=None):
+        """レイヤーの選択の色を「色を上書き」にして変える。変更前の設定は覚えておき、
+        _undo_selection_color で戻す（保存時は _on_project_write で変更前の設定を書き出す）。
+        color：付ける色。None なら、そのレイヤーの選択の色（無ければプロジェクトの選択色）の塗り35%。"""
+        if not hasattr(layer, 'selectionProperties'):
+            return
         from qgis.core import Qgis
         sp = layer.selectionProperties()
-        self._sel_color_layer_id = layer.id()
         cur = sp.selectionColor()
         cur_mode = sp.selectionRenderingMode()
         # 接続したままプロジェクトを保存した・QGIS が落ちた等で、このプラグインが付けた設定
@@ -1180,61 +1202,79 @@ class FcloudWindow(HoanrinMixin, MoriMixin, KeikakuMixin, RinchiMixin, Shinrinbo
             and (cur.red(), cur.green(), cur.blue()) == (255, 255, 0)
             and any(abs(cur.alphaF() - a) < 0.01 for a in (0.2, 0.35))
         )
-        if leftover:
-            self._sel_color_orig = QColor()  # invalid＝色の指定なし（デフォルト）
-            self._sel_mode_orig = Qgis.SelectionRenderingMode.Default
-        else:
-            self._sel_color_orig = QColor(cur)  # invalidな場合はコピーもinvalid
-            self._sel_mode_orig = cur_mode
+        if layer.id() not in self._sel_overrides:  # 二重に変えたときは最初の（変更前の）設定を覚えたままにする
+            if leftover:
+                # invalid＝色の指定なし（デフォルト）
+                self._sel_overrides[layer.id()] = (QColor(), Qgis.SelectionRenderingMode.Default)
+            else:
+                # invalidな場合はコピーもinvalid
+                self._sel_overrides[layer.id()] = (QColor(cur), cur_mode)
 
-        # レイヤーの選択色は「色を上書き」のときだけ使われる。それ以外のモードで残っている色
-        # （以前の設定の名残など）は表示に使われていないので、プロジェクトの選択色を元にする
-        base = sp.selectionColor()
-        if cur_mode != Qgis.SelectionRenderingMode.CustomColor or not base.isValid():
-            base = QgsProject.instance().selectionColor()
-        faded = QColor(base)
-        faded.setAlphaF(0.35)
-        sp.setSelectionColor(faded)
+        if color is None:
+            # レイヤーの選択色は「色を上書き」のときだけ使われる。それ以外のモードで残っている色
+            # （以前の設定の名残など）は表示に使われていないので、プロジェクトの選択色を元にする
+            base = sp.selectionColor()
+            if cur_mode != Qgis.SelectionRenderingMode.CustomColor or not base.isValid():
+                base = QgsProject.instance().selectionColor()
+            color = QColor(base)
+            color.setAlphaF(0.35)
+        sp.setSelectionColor(QColor(color))
         # selectionColor は selectionRenderingMode が CustomColor でないと反映されない
         sp.setSelectionRenderingMode(Qgis.SelectionRenderingMode.CustomColor)
         layer.triggerRepaint()
         self.iface.mapCanvas().refresh()
 
-    def _restore_selection_color(self):
-        if not self._sel_color_layer_id:
+    def _undo_selection_color(self, layer_id):
+        """_override_selection_color で変えた選択の色を、変更前の設定に戻す。"""
+        saved = self._sel_overrides.pop(layer_id, None)
+        if saved is None:
             return
-        layer = QgsProject.instance().mapLayer(self._sel_color_layer_id)
+        layer = QgsProject.instance().mapLayer(layer_id)
         if layer and not sip.isdeleted(layer) and hasattr(layer, 'selectionProperties'):
             sp = layer.selectionProperties()
-            sp.setSelectionColor(self._sel_color_orig or QColor())
-            sp.setSelectionRenderingMode(self._sel_mode_orig)
+            sp.setSelectionColor(saved[0] or QColor())
+            sp.setSelectionRenderingMode(saved[1])
             layer.triggerRepaint()
             self.iface.mapCanvas().refresh()
+
+    def _restore_selection_color(self):
+        """計画図レイヤーの選択の色を戻す。"""
+        if not self._sel_color_layer_id:
+            return
+        self._undo_selection_color(self._sel_color_layer_id)
         self._sel_color_layer_id = None
-        self._sel_color_orig = None
-        self._sel_mode_orig = None
+
+    def _restore_all_selection_colors(self):
+        """計画図・集計範囲のレイヤーの選択の色をすべて戻す（パネルを隠す・閉じる・プラグインの終了時）。"""
+        self._restore_selection_color()
+        if hasattr(self, '_od_restore_range_selection_color'):
+            self._od_restore_range_selection_color()
+        for layer_id in list(self._sel_overrides):
+            self._undo_selection_color(layer_id)
 
     def _on_project_write(self, doc):
         # 接続中に保存すると塗り35%の選択色がプロジェクトファイルに残り、プラグインを
         # 使わずに開くと戻せなくなる。画面の表示はそのままにして、書き出す XML の
-        # <selection> だけを変更前の設定に差し替える。
-        if not self._sel_color_layer_id:
-            return
-        layer = QgsProject.instance().mapLayer(self._sel_color_layer_id)
-        if not layer or sip.isdeleted(layer):
+        # <selection> だけを変更前の設定に差し替える（計画図・集計範囲のレイヤー）。
+        if not self._sel_overrides:
             return
         from qgis.core import QgsMapLayerSelectionProperties, QgsReadWriteContext
         maplayers = doc.elementsByTagName('maplayer')
         for i in range(maplayers.count()):
             elem = maplayers.at(i).toElement()
-            if elem.firstChildElement('id').text() != self._sel_color_layer_id:
+            layer_id = elem.firstChildElement('id').text()
+            saved = self._sel_overrides.get(layer_id)
+            if saved is None:
+                continue
+            layer = QgsProject.instance().mapLayer(layer_id)
+            if not layer or sip.isdeleted(layer):
                 continue
             old_sel = elem.firstChildElement('selection')
             if old_sel.isNull():
-                return
+                continue
             orig = QgsMapLayerSelectionProperties()
-            orig.setSelectionColor(self._sel_color_orig or QColor())
-            orig.setSelectionRenderingMode(self._sel_mode_orig)
+            orig.setSelectionColor(saved[0] or QColor())
+            orig.setSelectionRenderingMode(saved[1])
             symbol = layer.selectionProperties().selectionSymbol()
             if symbol is not None:
                 orig.setSelectionSymbol(symbol.clone())
@@ -1245,7 +1285,6 @@ class FcloudWindow(HoanrinMixin, MoriMixin, KeikakuMixin, RinchiMixin, Shinrinbo
             new_sel = scratch.firstChildElement('selection')
             if not new_sel.isNull():
                 elem.replaceChild(new_sel, old_sel)
-            return
 
     # 市町村コンボは接続レイヤーの属性からは作らない:
     #   ・保安林: _apply_hoanrin_city_filter（現行市町村の固定リスト）
@@ -1773,6 +1812,8 @@ class FcloudWindow(HoanrinMixin, MoriMixin, KeikakuMixin, RinchiMixin, Shinrinbo
                 self._apply_selection_color(self._connected_layer)
             self._connect_selection_signal()
             self._on_selection_changed(None, None, None)
+        if hasattr(self, '_od_apply_range_selection_color'):
+            self._od_apply_range_selection_color()  # 集計範囲のレイヤーも計画図と同じ選択の色にする
         if self._owner_feat is not None or self._cloud_owner_feat is not None:
             self._start_privacy_guard()
 
@@ -1783,13 +1824,13 @@ class FcloudWindow(HoanrinMixin, MoriMixin, KeikakuMixin, RinchiMixin, Shinrinbo
         self._disconnect_selection_signal()
         # 画面を隠したら選択色を元に戻す。QGIS の起動時に前回の画面が一瞬表示されて
         # すぐ隠される場合も、変えたままにしない（次に表示したときに改めて変える）
-        self._restore_selection_color()
+        self._restore_all_selection_colors()
         self._stop_privacy_guard()
 
     def _teardown_visible_state(self):
         """ドック純正 ✕ / 別ウィンドウのクローズ時に、選択色・ハイライト・
         プラグイン生成レイヤー・保留リクエストを片付ける。"""
-        self._restore_selection_color()
+        self._restore_all_selection_colors()
         self._clear_hoanrin_highlights()
         self._clear_selection_highlights()
         self._clear_mori_markers()
@@ -1810,6 +1851,10 @@ class FcloudWindow(HoanrinMixin, MoriMixin, KeikakuMixin, RinchiMixin, Shinrinbo
         self._seibi_cancel_all()
         try:
             QgsProject.instance().readProject.disconnect(self._on_project_read)
+        except (TypeError, RuntimeError):
+            pass  # 未接続時のTypeError/削除済みオブジェクトのRuntimeErrorは想定内
+        try:
+            QgsProject.instance().homePathChanged.disconnect(self._seibi_on_home_changed)
         except (TypeError, RuntimeError):
             pass  # 未接続時のTypeError/削除済みオブジェクトのRuntimeErrorは想定内
         try:

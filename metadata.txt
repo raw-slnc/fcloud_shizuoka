@@ -3,7 +3,7 @@ name=Fcloud Shizuoka
 qgisMinimumVersion=3.44
 qgisMaximumVersion=4.99
 description=Shizuoka Prefecture Forest Cloud information viewer. Links forest planning map (GeoPackage) with the Shizuoka Forest Cloud API to display forest register details, protective forest records, and project data, and displays the Shizuoka Prefecture forest resource analysis open data (airborne laser survey).
-version=1.3.0
+version=1.3.1
 author=Hideharu Masai
 email=hideharumasai@void.mints.ne.jp
 about=Displays forest information from the Shizuoka Prefecture Forest Cloud public system, linked to GeoPackage data created by Shinrinbo Code Converter. Provides a dock panel for browsing forest stand attributes, protective forest records, and forest management data. This plugin is specific to Shizuoka Prefecture. Requires a .gpkg or .shp layer containing a KEY1 field loaded in the QGIS project. The displayed information (protective forest ledger, Mori no Chikara reforestation project, forest management plans, forest land development, the Shizuoka Prefecture forest resource analysis data published on the G空間情報センター, etc.) is sourced from open data published by Shizuoka Prefecture and the Shizuoka Prefecture Forest Cloud, retrieved, processed, and formatted for easy reference in QGIS. / Support: https://paypal.me/rawslnc
@@ -15,6 +15,7 @@ about[ja]=静岡県森林クラウドの公開システムと連携し、Shinrin
 
     Support: https://paypal.me/rawslnc
 changelog=
+    1.3.1 - Forest Resource Information statistics now support analysis areas without メッシュ data, using 樹種ポリゴン and 小班集計 with optional 単木ポイント retrieval for complete statistics. Added a 集計範囲 selector for calculating statistics from a custom polygon layer, such as a survey area. Also improved duplicate-species handling and corrected outline visibility, selection colors, and ヒノキ類 point colors.
     1.3.0 - [CRITICAL FIX] Fixed a QGIS crash when pressing Ctrl+A in the 森林資源情報 table, which now supports stable multi-row selection, map highlighting, and copying. Improved ポリゴン data display and map/table behavior, with post-retrieval zoom and activation of the appropriate layer. Selected rows from 森林簿, 森林資源情報, 保安林台帳, and 森の力再生事業 can now be exported to CSV; GeoPackage export is also available for all except 保安林台帳. 森林簿 GeoPackage exports contain the corresponding forest-planning-map features and can be reused as a forest planning map layer. Also fixed the 静岡県 微地形表現図 layer in QGIS 3.44 and ensured it is inserted where it remains visible.
     1.2.4 - [IMPORTANT] Fixed the 森林簿 tab displaying the same Forest Cloud record more than once when a 小班 has multiple forest-register records with the same KEY1. Records are now matched by 整理番号 so differences in tree species and area are displayed correctly.
     1.2.3 - [IMPORTANT] The QGIS 3.x release now uses the same current code and features as the QGIS 4.x release; QGIS 3.44 or later is required. Added the 整備事業 tab for viewing forest management project data. Its filters are applied immediately and restore results when conditions are cleared; it also provides a full reset, avoids unnecessary data retrieval by reusing saved records, and can combine year- and municipality-filtered project geometries into a layer. The 森林簿 tab now supports displaying forest register information from the Forest Cloud web version. Added CSV export for the displayed table.
